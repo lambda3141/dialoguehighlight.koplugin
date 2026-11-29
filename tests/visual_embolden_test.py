@@ -37,21 +37,21 @@ STRENGTH_PARAMS: Dict[str, Tuple[float, float]] = {
     "strong": (1.50, 0.85),
 }
 
-# Dim narration blend-toward-background factors: (dim_factor)
+# Dim narration blend-toward-background factors: (dim_factor) — synced with dialogue_renderer.lua
 DIM_FACTORS: Dict[str, float] = {
-    "subtle": 0.30,
-    "medium": 0.48,
-    "strong": 0.64,
+    "subtle": 0.25,
+    "medium": 0.42,
+    "strong": 0.58,
 }
 
-# RGB text tint presets: (display_name, light_rgb, dark_rgb)
+# RGB text tint presets: (key, display_name, light_rgb, dark_rgb) — synced with dialogue_renderer.lua
 COLOR_PRESETS: List[Tuple[str, str, Tuple[int, int, int], Tuple[int, int, int]]] = [
-    ("navy", "Navy", (20, 56, 132), (130, 180, 255)),
-    ("warm_brown", "Warm brown", (122, 58, 22), (235, 178, 128)),
-    ("forest_green", "Forest green", (22, 98, 52), (132, 218, 158)),
-    ("burgundy", "Burgundy", (134, 24, 58), (242, 146, 172)),
-    ("slate", "Slate", (58, 76, 98), (172, 198, 224)),
-    ("amber", "Amber", (142, 86, 10), (245, 202, 118)),
+    ("navy", "Navy", (24, 62, 128), (138, 184, 245)),
+    ("warm_brown", "Warm brown", (122, 62, 24), (228, 178, 128)),
+    ("forest_green", "Forest green", (24, 98, 56), (132, 212, 162)),
+    ("burgundy", "Burgundy", (134, 28, 52), (236, 146, 164)),
+    ("slate", "Slate", (56, 78, 102), (172, 194, 218)),
+    ("amber", "Amber", (154, 88, 14), (244, 196, 112)),
 ]
 
 

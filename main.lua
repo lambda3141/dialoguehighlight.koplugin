@@ -599,6 +599,7 @@ function DialogueHighlight:addToMainMenu(menu_items)
             end,
             radio = true,
             checked_func = function() return self.strength == "custom" end,
+            check_callback_updates_menu = true,
             callback = function(touchmenu_instance)
                 self:showCustomStrengthDialog(touchmenu_instance)
             end,
@@ -667,6 +668,7 @@ function DialogueHighlight:addToMainMenu(menu_items)
             text = _("Override quote styles for this book"),
             separator = true,
             checked_func = function() return type(self.book_quote_cfg) == "table" end,
+            check_callback_updates_menu = true,
             callback = function(touchmenu_instance)
                 self:toggleBookQuoteOverride()
                 if touchmenu_instance then
@@ -676,6 +678,7 @@ function DialogueHighlight:addToMainMenu(menu_items)
         },
         {
             text = _("Reset book overrides"),
+            keep_menu_open = true,
             enabled_func = function() return self:hasBookOverrides() end,
             callback = function(touchmenu_instance)
                 self:resetBookOverrides()
@@ -692,7 +695,14 @@ function DialogueHighlight:addToMainMenu(menu_items)
         enabled_func = is_cre,
         sub_item_table = {
             {
-                text = _("Enable"),
+                text_func = function()
+                    if self.book_enabled_override == true then
+                        return _("Enable (forced on for this book)")
+                    elseif self.book_enabled_override == false then
+                        return _("Enable (forced off for this book)")
+                    end
+                    return _("Enable")
+                end,
                 checked_func = function() return self.enabled end,
                 callback = function()
                     self.enabled = not self.enabled
@@ -762,13 +772,17 @@ local function collectProtectBoxes(hl_boxes, offset_x, offset_y, max_y)
     return out
 end
 
-local function computeContentRect(ui, bb_w, bb_h, offset_x, offset_y, max_y)
+local function computeContentRect(ui, view, bb_w, bb_h, offset_x, offset_y, max_y)
     local left = offset_x
     local top = offset_y
     local right = bb_w
     local bottom = max_y or bb_h
 
     local doc = ui and ui.document
+    local is_scroll = (view and view.view_mode == "scroll")
+        or (doc and doc._view_mode ~= nil and doc._view_mode == doc.SCROLL_VIEW_MODE)
+    local is_page_mode = not is_scroll
+
     if doc then
         if doc.getPageMargins then
             local ok_m, margins = pcall(doc.getPageMargins, doc)
@@ -776,21 +790,23 @@ local function computeContentRect(ui, bb_w, bb_h, offset_x, offset_y, max_y)
                 if type(margins.left) == "number" and margins.left > 0 then
                     left = left + margins.left
                 end
-                if type(margins.top) == "number" and margins.top > 0 then
-                    top = top + margins.top
-                end
                 if type(margins.right) == "number" and margins.right > 0 then
                     right = right - margins.right
                 end
-                if type(margins.bottom) == "number" and margins.bottom > 0 then
-                    local margin_bottom = bb_h - margins.bottom
-                    if margin_bottom < bottom then
-                        bottom = margin_bottom
+                if is_page_mode then
+                    if type(margins.top) == "number" and margins.top > 0 then
+                        top = top + margins.top
+                    end
+                    if type(margins.bottom) == "number" and margins.bottom > 0 then
+                        local margin_bottom = bb_h - margins.bottom
+                        if margin_bottom < bottom then
+                            bottom = margin_bottom
+                        end
                     end
                 end
             end
         end
-        if doc.getHeaderHeight then
+        if is_page_mode and doc.getHeaderHeight then
             local ok_h, hh = pcall(doc.getHeaderHeight, doc)
             if ok_h and type(hh) == "number" and hh > 0 then
                 top = top + hh
@@ -917,9 +933,12 @@ function DialogueHighlight:paintTo(bb, x, y)
         end
     end
 
-    local hl_boxes = self.view and self.view.highlight and self.view.highlight.visible_boxes
+    local hl_boxes = self.view
+        and self.view.highlight_visible ~= false
+        and self.view.highlight
+        and self.view.highlight.visible_boxes
     local protect_boxes = collectProtectBoxes(hl_boxes, offset_x, offset_y, max_y)
-    local content_rect = computeContentRect(self.ui, bb_w, bb_h, offset_x, offset_y, max_y)
+    local content_rect = computeContentRect(self.ui, self.view, bb_w, bb_h, offset_x, offset_y, max_y)
 
     -- For dim_narration, keep dialogue boxes intact and pass saved highlights in
     -- opts.protect_boxes so neither dialogue nor saved highlights get dimmed.

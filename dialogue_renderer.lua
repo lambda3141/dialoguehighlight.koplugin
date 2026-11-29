@@ -161,6 +161,7 @@ local custom_dim_cache = {
 }
 
 local function clamp(v, lo, hi)
+    if not v or v ~= v then return lo end
     if v < lo then return lo end
     if v > hi then return hi end
     return v
@@ -180,8 +181,10 @@ end
 
 local function resolveEmboldenParams(strength, opts)
     if strength == "custom" then
-        local gain = tonumber(opts and opts.custom_gain) or DEFAULT_CUSTOM_GAIN
-        local shift = tonumber(opts and opts.custom_shift) or DEFAULT_CUSTOM_SHIFT
+        local gain = tonumber(opts and opts.custom_gain)
+        if not gain or gain ~= gain then gain = DEFAULT_CUSTOM_GAIN end
+        local shift = tonumber(opts and opts.custom_shift)
+        if not shift or shift ~= shift then shift = DEFAULT_CUSTOM_SHIFT end
         return clamp(gain, 1.00, 2.00), clamp(shift, 0.00, 1.00)
     end
     local params = EMBOLDEN_PARAMS[strength] or EMBOLDEN_PARAMS.medium
@@ -702,9 +705,18 @@ local function renderTint(bb, boxes, strength, bb_w, bb_h, opts)
     local max_ink = is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
     local inv_max_ink = 1.0 / max_ink
 
+    -- On non-Android SW-invert RGB devices (getInverse() == 1, canUseCbb() == false),
+    -- getPixel/setPixel invert relative to raw display memory, so flip visible-dark
+    -- selection and pre-invert the target RGB in getPixel/setPixel space.
+    local sw_inv = (bb:getInverse() == 1 and not bb:canUseCbb())
+    local visible_is_dark = sw_inv and (not is_dark) or is_dark
+
     local preset = resolveColorPreset(opts)
-    local rgb = is_dark and preset.dark or preset.light
+    local rgb = visible_is_dark and preset.dark or preset.light
     local tr, tg, tb = rgb[1], rgb[2], rgb[3]
+    if sw_inv then
+        tr, tg, tb = 255 - tr, 255 - tg, 255 - tb
+    end
     local tint_mix = resolveTintMix(strength, opts)
     local has_alpha = (bb:getType() == TYPE_BBRGB32)
 
@@ -760,17 +772,24 @@ local function renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
     local max_ink = is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
     local inv_max_ink = 1.0 / max_ink
 
+    local sw_inv = (bb:getInverse() == 1 and not bb:canUseCbb())
+    local visible_is_dark = sw_inv and (not is_dark) or is_dark
+
     local gain, shift = resolveEmboldenParams(strength, opts)
     local tint_mix = resolveTintMix(strength, opts)
     local preset = resolveColorPreset(opts)
-    local rgb = is_dark and preset.dark or preset.light
+    local rgb = visible_is_dark and preset.dark or preset.light
+    local pr, pg, pb = rgb[1], rgb[2], rgb[3]
+    if sw_inv then
+        pr, pg, pb = 255 - pr, 255 - pg, 255 - pb
+    end
     local has_alpha = (bb:getType() == TYPE_BBRGB32)
 
     -- Effective full-ink target blends neutral ink (0 or 255) toward preset by tint_mix
     local neutral = is_dark and 255 or 0
-    local target_r = neutral + (rgb[1] - neutral) * tint_mix
-    local target_g = neutral + (rgb[2] - neutral) * tint_mix
-    local target_b = neutral + (rgb[3] - neutral) * tint_mix
+    local target_r = neutral + (pr - neutral) * tint_mix
+    local target_g = neutral + (pg - neutral) * tint_mix
+    local target_b = neutral + (pb - neutral) * tint_mix
 
     local dr_bg = target_r - bg_r
     local dg_bg = target_g - bg_g
@@ -835,16 +854,33 @@ local function detectEffectiveIsDark(bb, bb_w, bb_h)
     return bg_lum < 128
 end
 
+--- Detect whether the visibly displayed background on screen is dark.
+-- Distinct from detectEffectiveIsDark() when getInverse() == 1: on Android night mode
+-- (canUseCbb() == true) the raw buffer is white and inverted at blit time, whereas on
+-- non-Android SW-invert RGB devices (canUseCbb() == false) raw memory is black and
+-- getPixel() returns white.
+local function detectVisibleIsDark(bb, bb_w, bb_h)
+    local bg_lum = detectBackgroundGeneric(bb, bb_w, bb_h, false)
+    if bb:getInverse() == 1 and not bb:canUseCbb() then
+        return bg_lum >= 128
+    end
+    return bg_lum < 128
+end
+
 --- Render subtle/medium/strong background shading over each box.
 local function renderShade(bb, boxes, strength, bb_w, bb_h, opts)
     local is_rgb = bb:isRGB()
-    local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
 
     if is_rgb and bb.blendRectRGB32 then
+        local visible_is_dark = detectVisibleIsDark(bb, bb_w, bb_h)
         local preset = resolveColorPreset(opts)
-        local rgb = is_dark and preset.dark or preset.light
+        local rgb = visible_is_dark and preset.dark or preset.light
+        local r, g, b = rgb[1], rgb[2], rgb[3]
+        if bb:getInverse() == 1 then
+            r, g, b = 255 - r, 255 - g, 255 - b
+        end
         local alpha = resolveShadeAlpha(strength, opts, true)
-        local shade_color = ColorRGB32(rgb[1], rgb[2], rgb[3], floor(alpha * 255 + 0.5))
+        local shade_color = ColorRGB32(r, g, b, floor(alpha * 255 + 0.5))
 
         for i = 1, #boxes do
             local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
@@ -855,6 +891,7 @@ local function renderShade(bb, boxes, strength, bb_w, bb_h, opts)
         return
     end
 
+    local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
     local alpha = resolveShadeAlpha(strength, opts, false)
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
@@ -874,14 +911,19 @@ end
 local function renderUnderline(bb, boxes, strength, bb_w, bb_h, opts)
     local params = resolveUnderlineParams(strength, opts)
     local thickness = params.thickness
-    local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
     local use_rgb = bb:isRGB() and bb.paintRectRGB32 ~= nil
     local color
     if use_rgb then
+        local visible_is_dark = detectVisibleIsDark(bb, bb_w, bb_h)
         local preset = resolveColorPreset(opts)
-        local rgb = is_dark and preset.dark or preset.light
-        color = ColorRGB32(rgb[1], rgb[2], rgb[3], 0xFF)
+        local rgb = visible_is_dark and preset.dark or preset.light
+        local r, g, b = rgb[1], rgb[2], rgb[3]
+        if bb:getInverse() == 1 then
+            r, g, b = 255 - r, 255 - g, 255 - b
+        end
+        color = ColorRGB32(r, g, b, 0xFF)
     else
+        local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
         color = is_dark and params.dark_color or params.light_color
     end
 

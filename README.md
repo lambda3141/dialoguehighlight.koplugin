@@ -69,6 +69,7 @@ You can assign **Toggle dialogue highlight** or **Cycle dialogue highlight style
 
 - A single uninterrupted quote spanning 3 or more pages is carried over cleanly during sequential reading, but jumping directly to an uncached middle page that contains neither the opening nor closing quotation mark will not detect it until the opening page is visited.
 - On grayscale e-ink screens (`BB8`/`BB4`), `Text tint` and `Text tint + embolden` fall back to stroke emboldening.
+- Because CREngine's enhanced regex search buffers paragraphs starting at the current page's first visible character, an inline em-dash that happens to wrap onto the exact first character of a new page may occasionally match `Quotation dash` for the remainder of that paragraph.
 
 ## Development & Tests
 
