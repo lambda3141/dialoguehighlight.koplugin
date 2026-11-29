@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Lua and quote tests
+        run: |
+          python3 tests/check_lua.py --strict
+          python3 tests/test_quotes.py
+
+      - name: Package dialoguehighlight.koplugin.zip
+        run: |
+          rm -rf build dialoguehighlight.koplugin.zip
+          mkdir -p build/dialoguehighlight.koplugin
+          cp _meta.lua main.lua dialogue_finder.lua dialogue_renderer.lua README.md LICENSE build/dialoguehighlight.koplugin/
+          (cd build && zip -r ../dialoguehighlight.koplugin.zip dialoguehighlight.koplugin)
+          unzip -l dialoguehighlight.koplugin.zip
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dialoguehighlight.koplugin.zip
+          generate_release_notes: true
