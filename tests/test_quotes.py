@@ -6,12 +6,14 @@ Lua decimal byte escapes into UTF-8), verifies CREngine's `checkEvilRegex`
 safety, and simulates CREngine's `lvtinydom.cpp` `offs++` overlapping scan loop
 plus `dialogue_finder.lua`'s `filterOverlappingRanges` deduplication.
 
-Covers all five configurable quote styles:
-  - curly_double:    “…”
-  - straight_double: "…"
-  - guillemets:      «…»
-  - cjk_brackets:    「…」 and 『…』
-  - curly_single:    ‘…’ (without false positives on contractions/apostrophes)
+Covers all seven configurable quote styles (v0.2.0 contract):
+  - curly_double:           “…”
+  - straight_double:        "…"
+  - guillemets:             «…»
+  - cjk_brackets:           「…」 and 『…』
+  - curly_single:           ‘…’ (without false positives on contractions/apostrophes)
+  - quotation_dash:         paragraph-leading — (U+2014) or ― (U+2015)
+  - multiparagraph_english: paragraph-opening “ or " without a closing quote in that paragraph
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from __future__ import annotations
 import re
 import unittest
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 FINDER_PATH = ROOT / "dialogue_finder.lua"
@@ -35,13 +37,17 @@ LCJK1 = "\u300C"  # 「
 RCJK1 = "\u300D"  # 」
 LCJK2 = "\u300E"  # 『
 RCJK2 = "\u300F"  # 』
+EMDASH = "\u2014"  # —
+HORBAR = "\u2015"  # ―
 
-OPEN_CLOSE_PAIRS: Dict[str, List[Tuple[str, str]]] = {
-    "curly_double": [(LDQUO, RDQUO)],
-    "straight_double": [('"', '"')],
-    "guillemets": [(LAQUO, RAQUO)],
-    "cjk_brackets": [(LCJK1, RCJK1), (LCJK2, RCJK2)],
-    "curly_single": [(LSQUO, RSQUO)],
+EXPECTED_QUOTE_KEYS = {
+    "curly_double",
+    "straight_double",
+    "guillemets",
+    "cjk_brackets",
+    "curly_single",
+    "quotation_dash",
+    "multiparagraph_english",
 }
 
 # CREngine lvtinydom.cpp checkEvilRegex rejects nested quantifiers matching this pattern
@@ -117,7 +123,7 @@ LUA_PATTERNS = load_lua_quote_patterns()
 
 
 def crengine_find_text_and_filter(text: str, cfg: Dict[str, bool]) -> List[str]:
-    """Simulate CREngine's `findTextEnhanced` `offs++` loop + `filterOverlappingRanges`."""
+    """Simulate CREngine's per-block `findTextEnhanced` `offs++` loop + `filterOverlappingRanges`."""
     parts = [LUA_PATTERNS[k] for k in LUA_PATTERNS if cfg.get(k)]
     if not parts:
         return []
@@ -147,6 +153,14 @@ def crengine_find_text_and_filter(text: str, cfg: Dict[str, bool]) -> List[str]:
             accepted.append((s, e))
 
     return [text[s:e] for s, e in accepted]
+
+
+def crengine_find_paragraphs(paragraphs: Sequence[str], cfg: Dict[str, bool]) -> List[str]:
+    """Simulate CREngine executing regex search independently per paragraph block."""
+    results: List[str] = []
+    for para in paragraphs:
+        results.extend(crengine_find_text_and_filter(para, cfg))
+    return results
 
 
 def find_cross_page_spans(prev_page: str, curr_page: str, cfg: Dict[str, bool]) -> List[str]:
@@ -190,11 +204,17 @@ class TestDialogueQuotes(unittest.TestCase):
             "guillemets": True,
             "cjk_brackets": True,
             "curly_single": False,
+            "quotation_dash": False,
+            "multiparagraph_english": False,
         }
 
     def test_patterns_loaded_and_pass_check_evil_regex(self) -> None:
-        expected_keys = {"curly_double", "straight_double", "guillemets", "cjk_brackets", "curly_single"}
-        self.assertEqual(set(LUA_PATTERNS.keys()), expected_keys)
+        self.assertEqual(set(LUA_PATTERNS.keys()), EXPECTED_QUOTE_KEYS)
+        for key, pattern in LUA_PATTERNS.items():
+            self.assertIsNone(
+                CRE_EVIL_REGEX.search(pattern),
+                f"Pattern '{key}' triggers CREngine checkEvilRegex: {pattern!r}",
+            )
         combined = "|".join(LUA_PATTERNS.values())
         self.assertIsNone(CRE_EVIL_REGEX.search(combined))
 
@@ -258,6 +278,107 @@ class TestDialogueQuotes(unittest.TestCase):
             spans,
             [f"{LDQUO}He told me {LSQUO}never look back{RSQUO} at the gate.{RDQUO}"],
         )
+
+    def test_quotation_dash_paragraph_leading_and_inline_ignored(self) -> None:
+        self.assertIn("quotation_dash", LUA_PATTERNS)
+        cfg = dict(self.default_cfg, quotation_dash=True)
+        paragraphs = [
+            f"She paused{EMDASH}hesitating{EMDASH}before opening the door.",
+            f"{EMDASH} Are you coming? {EMDASH}he asked softly.",
+            f"  {HORBAR} Not until sunrise, I{RSQUO}m afraid.",
+            "The corridor remained silent.",
+        ]
+        spans = crengine_find_paragraphs(paragraphs, cfg)
+        self.assertEqual(len(spans), 2)
+        self.assertTrue(spans[0].lstrip().startswith(EMDASH))
+        self.assertIn("Are you coming?", spans[0])
+        self.assertTrue(spans[1].lstrip().startswith(HORBAR))
+        self.assertIn("Not until sunrise", spans[1])
+
+    def test_quotation_dash_disabled_by_default(self) -> None:
+        paragraphs = [
+            f"{EMDASH} Are you coming?",
+            f"{HORBAR} Not until sunrise.",
+        ]
+        spans = crengine_find_paragraphs(paragraphs, self.default_cfg)
+        self.assertEqual(spans, [])
+
+    def test_multiparagraph_english_curly_double(self) -> None:
+        self.assertIn("multiparagraph_english", LUA_PATTERNS)
+        cfg = dict(self.default_cfg, multiparagraph_english=True)
+        paragraphs = [
+            f"{LDQUO}Listen closely, because I{RSQUO}m only going to say this once.",
+            f"{LDQUO}When the bell rings at midnight, take the eastern road.",
+            f"{LDQUO}Don{RSQUO}t look back until you reach the river.{RDQUO} She turned away.",
+            "Narration without any quotes at all.",
+        ]
+        spans = crengine_find_paragraphs(paragraphs, cfg)
+        self.assertEqual(
+            spans,
+            [
+                f"{LDQUO}Listen closely, because I{RSQUO}m only going to say this once.",
+                f"{LDQUO}When the bell rings at midnight, take the eastern road.",
+                f"{LDQUO}Don{RSQUO}t look back until you reach the river.{RDQUO}",
+            ],
+        )
+
+    def test_multiparagraph_english_straight_double(self) -> None:
+        self.assertIn("multiparagraph_english", LUA_PATTERNS)
+        cfg = dict(self.default_cfg, multiparagraph_english=True)
+        paragraphs = [
+            '"First paragraph of a long speech without a closing quote.',
+            '"Second paragraph still continuing.',
+            '"Final paragraph closes here." He sat down.',
+        ]
+        spans = crengine_find_paragraphs(paragraphs, cfg)
+        self.assertEqual(
+            spans,
+            [
+                '"First paragraph of a long speech without a closing quote.',
+                '"Second paragraph still continuing.',
+                '"Final paragraph closes here."',
+            ],
+        )
+
+    def test_multiparagraph_english_does_not_leak_after_closed_quote(self) -> None:
+        self.assertIn("multiparagraph_english", LUA_PATTERNS)
+        cfg = dict(self.default_cfg, multiparagraph_english=True)
+        paragraphs = [
+            f"{LDQUO}Short reply,{RDQUO} she said. Then he left the room.",
+            '"Another short reply," he added. Silence followed.',
+        ]
+        spans = crengine_find_paragraphs(paragraphs, cfg)
+        self.assertEqual(spans, [f"{LDQUO}Short reply,{RDQUO}", '"Another short reply,"'])
+
+    def test_multiparagraph_english_disabled_by_default(self) -> None:
+        paragraphs = [
+            f"{LDQUO}Unclosed opening paragraph of a multi-paragraph speech.",
+            '"Unclosed straight-quote paragraph.',
+        ]
+        spans = crengine_find_paragraphs(paragraphs, self.default_cfg)
+        self.assertEqual(spans, [])
+
+    def test_mixed_styles_together(self) -> None:
+        self.assertIn("quotation_dash", LUA_PATTERNS)
+        self.assertIn("multiparagraph_english", LUA_PATTERNS)
+        cfg = dict(
+            self.default_cfg,
+            curly_single=True,
+            quotation_dash=True,
+            multiparagraph_english=True,
+        )
+        paragraphs = [
+            f"Narration{EMDASH}with an inline dash{EMDASH}and {LDQUO}a curly quote.{RDQUO}",
+            f"{EMDASH} A dash-led line of dialogue.",
+            f"{LDQUO}An unclosed multi-paragraph speech with it{RSQUO}s contraction.",
+            f"French: {LAQUO}Bonjour.{RAQUO}",
+        ]
+        spans = crengine_find_paragraphs(paragraphs, cfg)
+        self.assertEqual(len(spans), 4)
+        self.assertEqual(spans[0], f"{LDQUO}a curly quote.{RDQUO}")
+        self.assertTrue(spans[1].lstrip().startswith(EMDASH))
+        self.assertEqual(spans[2], f"{LDQUO}An unclosed multi-paragraph speech with it{RSQUO}s contraction.")
+        self.assertEqual(spans[3], f"{LAQUO}Bonjour.{RAQUO}")
 
     def test_cross_page_quote_continuation(self) -> None:
         page1 = f"She stepped forward and said, {LDQUO}We have to leave before dawn"

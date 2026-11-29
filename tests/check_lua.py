@@ -36,7 +36,9 @@ KOREADER_MODULES = {
     "ui/uimanager",
     "ui/widget/container/widgetcontainer",
     "ui/widget/infomessage",
+    "ui/widget/multiinputdialog",
     "ui/widget/notification",
+    "ui/widget/spinwidget",
     "util",
 }
 
@@ -306,7 +308,7 @@ def check_contracts(root: Path) -> List[str]:
     meta_path = root / "_meta.lua"
     if meta_path.exists():
         meta_text = meta_path.read_text(encoding="utf-8")
-        for needle in ('version = "0.1.0"', "fullname", "description"):
+        for needle in ('version = "0.2.0"', "fullname", "description"):
             if needle not in meta_text:
                 errors.append(f"_meta.lua: missing expected metadata field ({needle})")
         if re.search(r'^\s*name\s*=', meta_text, re.MULTILINE):
@@ -323,11 +325,23 @@ def check_contracts(root: Path) -> List[str]:
             'require("dialogue_finder")',
             'require("dialogue_renderer")',
             '"toggle_dialogue_highlight"',
+            '"cycle_dialogue_highlight_style"',
             'sorting_hint = "tools"',
             'registerViewModule("dialogue_highlight"',
             "getBoxesForCurrentPage",
             "DialogueRenderer.renderBoxes",
             "pcall(",
+            "onReadSettings",
+            "onSaveSettings",
+            "tint_embolden",
+            "dim_narration",
+            "quotation_dash",
+            "multiparagraph_english",
+            "color_preset",
+            "custom_gain",
+            "custom_shift",
+            "content_rect",
+            "protect_boxes",
         ]
         for snippet in required_snippets:
             if snippet not in main_text:
