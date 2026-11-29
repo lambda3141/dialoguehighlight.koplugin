@@ -35,6 +35,10 @@ local SCROLL_TOP_MARGIN = 100
 -- Curly single quotes allow internal apostrophes followed by non-whitespace,
 -- non-closing punctuation (e.g. ‘I don’t think so,’ or ‘C’était l’été’)
 -- without nested quantifiers that would trigger CREngine's checkEvilRegex.
+-- Block-start-anchored styles (quotation_dash, multiparagraph_english) are
+-- executed in a separate findText pass whose pattern begins with `^` so
+-- CREngine's findRegex/findRegexRev guard (`searchPattern[0] == '^'`) keeps
+-- `^` anchored to offset 0 of each rendered block instead of mid-paragraph.
 local QUOTE_PATTERNS = {
     -- U+201C “ ... U+201D ”
     curly_double = "\226\128\156[^\226\128\156\226\128\157]+\226\128\157",
@@ -46,6 +50,10 @@ local QUOTE_PATTERNS = {
     cjk_brackets = "\227\128\140[^\227\128\140\227\128\141]+\227\128\141|\227\128\142[^\227\128\142\227\128\143]+\227\128\143",
     -- U+2018 ‘ ... U+2019 ’ (tolerating contractions like don’t, C’était)
     curly_single = "\226\128\152(?:[^\226\128\152\226\128\153]|\226\128\153(?=[^\\s.,;:!?\\)\\]\226\128\166\226\128\148\226\128\147]))+\226\128\153",
+    -- Paragraph-leading em-dash (U+2014 —) or horizontal bar (U+2015 ―) with text
+    quotation_dash = "^[^\\S\\r\\n]*[\226\128\148\226\128\149][ \\t\194\160\226\128\137\226\128\175\226\128\148\226\128\149]*[^\\s\226\128\148\226\128\149][^\\r\\n]*$",
+    -- Paragraph-opening U+201C “ or straight " with no closing quote in paragraph
+    multiparagraph_english = '^[^\\S\\r\\n]*(?:\226\128\156[^\226\128\156\226\128\157\\r\\n]+|"[^"\\r\\n]+)$',
 }
 
 -- Literal quote characters per style used for fast visible-text pre-filtering
@@ -56,6 +64,8 @@ local QUOTE_CHARS = {
     guillemets = { "\194\171", "\194\187" },
     cjk_brackets = { "\227\128\140", "\227\128\141", "\227\128\142", "\227\128\143" },
     curly_single = { "\226\128\152", "\226\128\153" },
+    quotation_dash = { "\226\128\148", "\226\128\149" },
+    multiparagraph_english = { "\226\128\156", '"' },
 }
 
 local QUOTE_KEYS = {
@@ -64,7 +74,17 @@ local QUOTE_KEYS = {
     "guillemets",
     "cjk_brackets",
     "curly_single",
+    "quotation_dash",
+    "multiparagraph_english",
 }
+
+local ANCHORED_QUOTE_KEYS = {
+    quotation_dash = true,
+    multiparagraph_english = true,
+}
+
+DialogueFinder.QUOTE_KEYS = QUOTE_KEYS
+DialogueFinder.QUOTE_PATTERNS = QUOTE_PATTERNS
 
 function DialogueFinder:new(o)
     o = o or {}
@@ -87,25 +107,44 @@ function DialogueFinder:invalidate()
     self._scroll_win_bottom = nil
 end
 
-local function buildPatternAndKey(quote_cfg)
+local function buildPatternsAndKey(quote_cfg)
     if type(quote_cfg) ~= "table" then
-        return nil, nil
+        return nil, nil, nil
     end
-    local parts = {}
+    local inline_parts = {}
+    local anchored_parts = {}
     local key_parts = {}
     for i = 1, #QUOTE_KEYS do
         local k = QUOTE_KEYS[i]
         if quote_cfg[k] then
-            parts[#parts + 1] = QUOTE_PATTERNS[k]
+            local pat = QUOTE_PATTERNS[k]
+            if ANCHORED_QUOTE_KEYS[k] then
+                anchored_parts[#anchored_parts + 1] = pat
+            else
+                inline_parts[#inline_parts + 1] = pat
+            end
             key_parts[i] = "1"
         else
             key_parts[i] = "0"
         end
     end
-    if #parts == 0 then
-        return nil, nil
+    if #inline_parts == 0 and #anchored_parts == 0 then
+        return nil, nil, nil
     end
-    return table.concat(parts, "|"), table.concat(key_parts)
+    local inline_pattern = #inline_parts > 0 and table.concat(inline_parts, "|") or nil
+    local anchored_pattern = nil
+    if #anchored_parts == 1 then
+        anchored_pattern = anchored_parts[1]
+    elseif #anchored_parts > 1 then
+        -- Hoist `^` to index 0 so CREngine's `searchPattern[0] == '^'` guard
+        -- in lvtinydom.cpp (findRegex / findRegexRev) stays active.
+        local bodies = {}
+        for i = 1, #anchored_parts do
+            bodies[i] = anchored_parts[i]:gsub("^%^", "")
+        end
+        anchored_pattern = "^(?:" .. table.concat(bodies, "|") .. ")"
+    end
+    return inline_pattern, anchored_pattern, table.concat(key_parts)
 end
 
 local function hasWindowStack()
@@ -222,6 +261,15 @@ local function safeFindText(raw_doc, pattern, origin, reverse)
         return nil
     end
     return res
+end
+
+local function findPatterns(raw_doc, inline_pattern, anchored_pattern, origin, reverse, on_results)
+    if inline_pattern then
+        on_results(safeFindText(raw_doc, inline_pattern, origin, reverse))
+    end
+    if anchored_pattern then
+        on_results(safeFindText(raw_doc, anchored_pattern, origin, reverse))
+    end
 end
 
 --- Filter overlapping matches produced by CREngine's `offs++` regex loop.
@@ -483,8 +531,8 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
         return {}
     end
 
-    local pattern, cfg_key = buildPatternAndKey(quote_cfg)
-    if not pattern then
+    local inline_pattern, anchored_pattern, cfg_key = buildPatternsAndKey(quote_cfg)
+    if not inline_pattern and not anchored_pattern then
         return {}
     end
 
@@ -565,8 +613,8 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                 end
             end
 
-            collectRaw(safeFindText(raw_doc, pattern, 0, false))
-            collectRaw(safeFindText(raw_doc, pattern, 1, true))
+            findPatterns(raw_doc, inline_pattern, anchored_pattern, 0, false, collectRaw)
+            findPatterns(raw_doc, inline_pattern, anchored_pattern, 1, true, collectRaw)
 
             self._scroll_spans = filterOverlappingRanges(raw_doc, all_spans)
             self._scroll_win_top = math.max(0, view_top - view_h)
@@ -646,15 +694,17 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
         end
     end
 
+    local function collectResults(res)
+        if not res then return end
+        for i = 1, #res do
+            local r = res[i]
+            collectRange(r["start"], r["end"])
+        end
+    end
+
     -- 1. Forward scan starting on the current page (only when quote chars exist on screen).
     if screen_has_quotes then
-        local fwd_res = safeFindText(raw_doc, pattern, 0, false)
-        if fwd_res then
-            for i = 1, #fwd_res do
-                local r = fwd_res[i]
-                collectRange(r["start"], r["end"])
-            end
-        end
+        findPatterns(raw_doc, inline_pattern, anchored_pattern, 0, false, collectResults)
     end
 
     -- 2. Handle quotes that started on a previous page and continue onto cur_page.
@@ -667,13 +717,7 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                 end
             end
         elseif screen_has_quotes then
-            local back_res = safeFindText(raw_doc, pattern, 1, true)
-            if back_res then
-                for i = 1, #back_res do
-                    local r = back_res[i]
-                    collectRange(r["start"], r["end"])
-                end
-            end
+            findPatterns(raw_doc, inline_pattern, anchored_pattern, 1, true, collectResults)
         end
     end
 
