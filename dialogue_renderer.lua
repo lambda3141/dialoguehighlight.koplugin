@@ -1,15 +1,25 @@
 --[[--
 Pixel-level dialogue highlight renderer for KOReader Blitbuffers.
 
-Supports three visual styles ("embolden", "shade", "underline") at three
-strengths ("subtle", "medium", "strong"):
-  - "embolden": Fast LuaJIT FFI path for Blitbuffer.TYPE_BB8 (with all 4
-    rotations, right-to-left row scan, +1px horizontal ink shift, 256-entry
-    precomputed LUTs with noise floor d < 12, and 5-point edge background
-    auto-detection for light, sepia, and dark modes) plus a generic
-    getPixel/setPixel fallback for BB4, BB8A, RGB16, RGB24, and RGB32.
-  - "shade": Subtle/medium/strong background shading via darkenRect/lightenRect.
-  - "underline": Subtle/medium/strong bottom underline via paintRect.
+Supports six visual styles across four strengths ("subtle", "medium", "strong",
+"custom"):
+  - "embolden": Fast LuaJIT FFI path for Blitbuffer.TYPE_BB8 (all 4 rotations,
+    right-to-left row scan, +1px horizontal ink shift, 256-entry LUTs with
+    noise floor d < 12, and 5-point vertical-margin background detection for
+    light, sepia, and dark modes) plus a generic fallback for BB4, BB8A, and
+    RGB buffers. Supports custom gain/shift parameters.
+  - "tint": Anti-aliasing-preserving RGB text color tinting on RGB buffers
+    with light/sepia and dark-mode preset palettes; falls back cleanly to
+    "embolden" on grayscale buffers.
+  - "tint_embolden": Combined RGB text color tinting and emboldening on RGB
+    buffers; falls back cleanly to "embolden" on grayscale buffers.
+  - "shade": Colored translucent shading on RGB buffers (via blendRectRGB32)
+    and grayscale shading on non-RGB buffers (via darkenRect/lightenRect).
+  - "underline": Preset-colored underline on RGB buffers (via paintRectRGB32)
+    and grayscale underline on non-RGB buffers (via paintRect).
+  - "dim_narration": Preserves dialogue boxes and protected boxes (e.g. saved
+    highlights) at full contrast while softening non-dialogue ink inside the
+    page content region toward the detected background color.
 
 @module dialogue_renderer
 --]]
@@ -33,6 +43,9 @@ local ColorRGB24 = Blitbuffer.ColorRGB24
 local ColorRGB32 = Blitbuffer.ColorRGB32
 
 local NOISE_FLOOR = 12
+local DEFAULT_COLOR_PRESET = "navy"
+local DEFAULT_CUSTOM_GAIN = 1.30
+local DEFAULT_CUSTOM_SHIFT = 0.60
 
 -- Embolden parameters:
 --   gain:  multiplier on existing ink distance from background
@@ -43,11 +56,60 @@ local EMBOLDEN_PARAMS = {
     strong = { gain = 1.50, shift = 0.85 },
 }
 
--- Shade opacity factors (passed to darkenRect / lightenRect)
+-- RGB color presets for light/sepia and dark modes
+local COLOR_PRESETS = {
+    navy = {
+        light = { 24, 62, 128 },
+        dark  = { 138, 184, 245 },
+    },
+    warm_brown = {
+        light = { 122, 62, 24 },
+        dark  = { 228, 178, 128 },
+    },
+    forest_green = {
+        light = { 24, 98, 56 },
+        dark  = { 132, 212, 162 },
+    },
+    burgundy = {
+        light = { 134, 28, 52 },
+        dark  = { 236, 146, 164 },
+    },
+    slate = {
+        light = { 56, 78, 102 },
+        dark  = { 172, 194, 218 },
+    },
+    amber = {
+        light = { 154, 88, 14 },
+        dark  = { 244, 196, 112 },
+    },
+}
+
+-- RGB tint intensity (blend toward target preset ink color)
+local TINT_BLEND = {
+    subtle = 0.55,
+    medium = 0.80,
+    strong = 1.00,
+}
+
+-- Grayscale shade opacity factors (passed to darkenRect / lightenRect)
 local SHADE_ALPHA = {
     subtle = 0.08,
     medium = 0.15,
     strong = 0.24,
+}
+
+-- RGB shade opacity factors (passed to blendRectRGB32)
+local RGB_SHADE_ALPHA = {
+    subtle = 0.12,
+    medium = 0.20,
+    strong = 0.30,
+}
+
+-- Narration dimming factors (fraction of ink distance blended toward background)
+local DIM_FACTOR = {
+    subtle = 0.25,
+    medium = 0.42,
+    strong = 0.58,
 }
 
 -- Underline thickness (px) and grayscale colors for light vs dark backgrounds
@@ -69,28 +131,116 @@ local UNDERLINE_PARAMS = {
     },
 }
 
--- Cache of 256-entry LUT pairs keyed by [strength][bg] -> { self_lut, shift_lut, is_dark }
-local lut_cache = {
+-- Preset LUT caches keyed by [strength][bg]
+local embolden_lut_cache = {
     subtle = {},
     medium = {},
     strong = {},
 }
 
+-- Single-slot cache for custom embolden LUTs (prevents unbounded cache growth)
+local custom_embolden_cache = {
+    gain = nil,
+    shift = nil,
+    bg = nil,
+    entry = nil,
+}
+
+-- Preset LUT caches for dim_narration keyed by [strength][bg]
+local dim_lut_cache = {
+    subtle = {},
+    medium = {},
+    strong = {},
+}
+
+-- Single-slot cache for custom dim_narration LUTs
+local custom_dim_cache = {
+    factor = nil,
+    bg = nil,
+    lut = nil,
+}
+
+local function clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
 local function normalizeStrength(strength)
-    if EMBOLDEN_PARAMS[strength] then
+    if strength == "custom" or EMBOLDEN_PARAMS[strength] then
         return strength
     end
     return "medium"
 end
 
---- Build a 256-entry pair of uint8_t LUTs for a given strength and background luminance.
+local function resolveColorPreset(opts)
+    local name = opts and opts.color_preset or DEFAULT_COLOR_PRESET
+    return COLOR_PRESETS[name] or COLOR_PRESETS[DEFAULT_COLOR_PRESET]
+end
+
+local function resolveEmboldenParams(strength, opts)
+    if strength == "custom" then
+        local gain = tonumber(opts and opts.custom_gain) or DEFAULT_CUSTOM_GAIN
+        local shift = tonumber(opts and opts.custom_shift) or DEFAULT_CUSTOM_SHIFT
+        return clamp(gain, 1.00, 2.00), clamp(shift, 0.00, 1.00)
+    end
+    local params = EMBOLDEN_PARAMS[strength] or EMBOLDEN_PARAMS.medium
+    return params.gain, params.shift
+end
+
+--- Compute a normalized custom intensity in [0, 1] from custom gain/shift.
+local function resolveCustomIntensity(opts)
+    local gain, shift = resolveEmboldenParams("custom", opts)
+    local g_norm = clamp((gain - 1.00) / 0.60, 0.0, 1.0)
+    return clamp(0.5 * g_norm + 0.5 * shift, 0.0, 1.0)
+end
+
+local function resolveTintMix(strength, opts)
+    if strength == "custom" then
+        return clamp(0.45 + 0.55 * resolveCustomIntensity(opts), 0.35, 1.00)
+    end
+    return TINT_BLEND[strength] or TINT_BLEND.medium
+end
+
+local function resolveShadeAlpha(strength, opts, is_rgb)
+    if strength == "custom" then
+        local u = resolveCustomIntensity(opts)
+        if is_rgb then
+            return clamp(0.08 + 0.24 * u, 0.06, 0.35)
+        end
+        return clamp(0.06 + 0.22 * u, 0.05, 0.30)
+    end
+    if is_rgb then
+        return RGB_SHADE_ALPHA[strength] or RGB_SHADE_ALPHA.medium
+    end
+    return SHADE_ALPHA[strength] or SHADE_ALPHA.medium
+end
+
+local function resolveDimFactor(strength, opts)
+    if strength == "custom" then
+        return clamp(0.18 + 0.45 * resolveCustomIntensity(opts), 0.12, 0.68)
+    end
+    return DIM_FACTOR[strength] or DIM_FACTOR.medium
+end
+
+local function resolveUnderlineParams(strength, opts)
+    if strength == "custom" then
+        local u = resolveCustomIntensity(opts)
+        if u < 0.33 then
+            return UNDERLINE_PARAMS.subtle
+        elseif u < 0.67 then
+            return UNDERLINE_PARAMS.medium
+        end
+        return UNDERLINE_PARAMS.strong
+    end
+    return UNDERLINE_PARAMS[strength] or UNDERLINE_PARAMS.medium
+end
+
+--- Build a 256-entry pair of uint8_t LUTs for emboldening at (gain, shift, bg).
 -- Below NOISE_FLOOR (d < 12), self_lut[v] = v and shift_lut[v] = identity element
 -- (255 for min in light/sepia mode, 0 for max in dark mode), so background pixels
 -- and dithering noise are never modified.
-local function buildEmboldenLUTs(strength, bg)
-    local params = EMBOLDEN_PARAMS[strength]
-    local gain = params.gain
-    local shift = params.shift
+local function buildEmboldenLUTs(gain, shift, bg)
     local is_dark = bg < 128
 
     local self_lut = ffi.new("uint8_t[256]")
@@ -139,25 +289,103 @@ local function buildEmboldenLUTs(strength, bg)
     }
 end
 
-local function getEmboldenLUTs(strength, bg)
-    local by_bg = lut_cache[strength]
+local function getEmboldenLUTs(strength, bg, opts)
+    if strength == "custom" then
+        local gain, shift = resolveEmboldenParams("custom", opts)
+        if custom_embolden_cache.entry
+            and custom_embolden_cache.gain == gain
+            and custom_embolden_cache.shift == shift
+            and custom_embolden_cache.bg == bg
+        then
+            return custom_embolden_cache.entry
+        end
+        local entry = buildEmboldenLUTs(gain, shift, bg)
+        custom_embolden_cache.gain = gain
+        custom_embolden_cache.shift = shift
+        custom_embolden_cache.bg = bg
+        custom_embolden_cache.entry = entry
+        return entry
+    end
+
+    local by_bg = embolden_lut_cache[strength]
     local entry = by_bg[bg]
     if not entry then
-        entry = buildEmboldenLUTs(strength, bg)
+        local params = EMBOLDEN_PARAMS[strength]
+        entry = buildEmboldenLUTs(params.gain, params.shift, bg)
         by_bg[bg] = entry
     end
     return entry
+end
+
+--- Build a 256-entry uint8_t LUT for dimming ink pixels toward bg.
+-- Pixels within NOISE_FLOOR of bg are left untouched.
+local function buildDimLUT(factor, bg)
+    local is_dark = bg < 128
+    local keep = 1.0 - factor
+    local lut = ffi.new("uint8_t[256]")
+
+    if not is_dark then
+        for v = 0, 255 do
+            local d = bg - v
+            if d < NOISE_FLOOR then
+                lut[v] = v
+            else
+                local nv = bg - floor(d * keep + 0.5)
+                if nv < 0 then nv = 0 elseif nv > 255 then nv = 255 end
+                lut[v] = nv
+            end
+        end
+    else
+        for v = 0, 255 do
+            local d = v - bg
+            if d < NOISE_FLOOR then
+                lut[v] = v
+            else
+                local nv = bg + floor(d * keep + 0.5)
+                if nv < 0 then nv = 0 elseif nv > 255 then nv = 255 end
+                lut[v] = nv
+            end
+        end
+    end
+
+    return lut
+end
+
+local function getDimLUT(strength, bg, opts)
+    if strength == "custom" then
+        local factor = resolveDimFactor("custom", opts)
+        if custom_dim_cache.lut
+            and custom_dim_cache.factor == factor
+            and custom_dim_cache.bg == bg
+        then
+            return custom_dim_cache.lut
+        end
+        local lut = buildDimLUT(factor, bg)
+        custom_dim_cache.factor = factor
+        custom_dim_cache.bg = bg
+        custom_dim_cache.lut = lut
+        return lut
+    end
+
+    local by_bg = dim_lut_cache[strength]
+    local lut = by_bg[bg]
+    if not lut then
+        lut = buildDimLUT(DIM_FACTOR[strength], bg)
+        by_bg[bg] = lut
+    end
+    return lut
 end
 
 -- Precompute common pure-white (255) and pure-black (0) LUTs at module load
 for strength_name in pairs(EMBOLDEN_PARAMS) do
     getEmboldenLUTs(strength_name, 255)
     getEmboldenLUTs(strength_name, 0)
+    getDimLUT(strength_name, 255)
+    getDimLUT(strength_name, 0)
 end
 
 --- Return the median of 5 numeric values without table allocation.
 local function median5(a, b, c, d, e)
-    -- Sorting network for 5 elements (partial, sufficient for median)
     if a > b then a, b = b, a end
     if c > d then c, d = d, c end
     if a > c then a, c = c, a; b, d = d, b end
@@ -263,7 +491,7 @@ local function clampBox(box, bb_w, bb_h, expand_right)
 end
 
 --- Fast TYPE_BB8 embolden path using direct uint8_t* access and precomputed LUTs.
-local function emboldenBB8(bb, boxes, strength, bb_w, bb_h)
+local function emboldenBB8(bb, boxes, strength, bb_w, bb_h, opts)
     if bb.data == nil then return end
     local data = ffi.cast(uint8pt, bb.data)
     local rot = bb:getRotation()
@@ -272,7 +500,7 @@ local function emboldenBB8(bb, boxes, strength, bb_w, bb_h)
     local stride = tonumber(bb.stride)
 
     local bg = detectBackgroundBB8(data, rot, pw, ph, stride, bb_w, bb_h)
-    local luts = getEmboldenLUTs(strength, bg)
+    local luts = getEmboldenLUTs(strength, bg, opts)
     local self_lut = luts.self_lut
     local shift_lut = luts.shift_lut
     local is_dark = luts.is_dark
@@ -336,14 +564,14 @@ local function emboldenBB8(bb, boxes, strength, bb_w, bb_h)
 end
 
 --- Generic fallback embolden path for BB4, BB8A, RGB16, RGB24, and RGB32 via getPixel/setPixel.
-local function emboldenGeneric(bb, boxes, strength, bb_w, bb_h)
+local function emboldenGeneric(bb, boxes, strength, bb_w, bb_h, opts)
     local is_rgb = bb:isRGB()
     local bb_type = bb:getType()
 
     if not is_rgb then
         -- Grayscale non-BB8 (BB4, BB8A): reuse 256-entry LUTs
         local bg = detectBackgroundGeneric(bb, bb_w, bb_h, false)
-        local luts = getEmboldenLUTs(strength, bg)
+        local luts = getEmboldenLUTs(strength, bg, opts)
         local self_lut = luts.self_lut
         local shift_lut = luts.shift_lut
         local is_dark = luts.is_dark
@@ -383,9 +611,7 @@ local function emboldenGeneric(bb, boxes, strength, bb_w, bb_h)
     -- RGB buffers (RGB16, RGB24, RGB32): preserve sepia/tinted backgrounds per-channel
     local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
     local is_dark = bg_lum < 128
-    local params = EMBOLDEN_PARAMS[strength]
-    local gain = params.gain
-    local shift = params.shift
+    local gain, shift = resolveEmboldenParams(strength, opts)
     local has_alpha = (bb_type == TYPE_BBRGB32)
 
     for i = 1, #boxes do
@@ -455,6 +681,149 @@ local function emboldenGeneric(bb, boxes, strength, bb_w, bb_h)
     end
 end
 
+local function renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+    if bb:getType() == TYPE_BB8 then
+        emboldenBB8(bb, boxes, strength, bb_w, bb_h, opts)
+    else
+        emboldenGeneric(bb, boxes, strength, bb_w, bb_h, opts)
+    end
+end
+
+--- Render RGB text color tinting, preserving anti-aliasing against the detected background.
+-- Falls back to embolden on non-RGB buffers.
+local function renderTint(bb, boxes, strength, bb_w, bb_h, opts)
+    if not bb:isRGB() then
+        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+        return
+    end
+
+    local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
+    local is_dark = bg_lum < 128
+    local max_ink = is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
+    local inv_max_ink = 1.0 / max_ink
+
+    local preset = resolveColorPreset(opts)
+    local rgb = is_dark and preset.dark or preset.light
+    local tr, tg, tb = rgb[1], rgb[2], rgb[3]
+    local tint_mix = resolveTintMix(strength, opts)
+    local has_alpha = (bb:getType() == TYPE_BBRGB32)
+
+    local dr_bg = tr - bg_r
+    local dg_bg = tg - bg_g
+    local db_bg = tb - bg_b
+
+    for i = 1, #boxes do
+        local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
+        if x0 then
+            for y = y0, y1 do
+                for x = x0, x1 do
+                    local cur_c = bb:getPixel(x, y)
+                    local clum = cur_c:getColor8().a
+                    local ink_dist = is_dark and (clum - bg_lum) or (bg_lum - clum)
+                    if ink_dist >= NOISE_FLOOR then
+                        local alpha = ink_dist * inv_max_ink
+                        if alpha > 1.0 then alpha = 1.0 end
+
+                        local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
+                        local ir = bg_r + dr_bg * alpha
+                        local ig = bg_g + dg_bg * alpha
+                        local ib = bg_b + db_bg * alpha
+
+                        local nr = max(0, min(255, floor(cr + (ir - cr) * tint_mix + 0.5)))
+                        local ng = max(0, min(255, floor(cg + (ig - cg) * tint_mix + 0.5)))
+                        local nb = max(0, min(255, floor(cb + (ib - cb) * tint_mix + 0.5)))
+
+                        if nr ~= cr or ng ~= cg or nb ~= cb then
+                            if has_alpha then
+                                bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
+                            else
+                                bb:setPixel(x, y, ColorRGB24(nr, ng, nb))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+--- Render combined RGB text color tinting and emboldening in a single pass.
+-- Falls back to embolden on non-RGB buffers.
+local function renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+    if not bb:isRGB() then
+        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+        return
+    end
+
+    local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
+    local is_dark = bg_lum < 128
+    local max_ink = is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
+    local inv_max_ink = 1.0 / max_ink
+
+    local gain, shift = resolveEmboldenParams(strength, opts)
+    local tint_mix = resolveTintMix(strength, opts)
+    local preset = resolveColorPreset(opts)
+    local rgb = is_dark and preset.dark or preset.light
+    local has_alpha = (bb:getType() == TYPE_BBRGB32)
+
+    -- Effective full-ink target blends neutral ink (0 or 255) toward preset by tint_mix
+    local neutral = is_dark and 255 or 0
+    local target_r = neutral + (rgb[1] - neutral) * tint_mix
+    local target_g = neutral + (rgb[2] - neutral) * tint_mix
+    local target_b = neutral + (rgb[3] - neutral) * tint_mix
+
+    local dr_bg = target_r - bg_r
+    local dg_bg = target_g - bg_g
+    local db_bg = target_b - bg_b
+
+    for i = 1, #boxes do
+        local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
+        if x0 then
+            for y = y0, y1 do
+                for x = x1, x0, -1 do
+                    local cur_c = bb:getPixel(x, y)
+                    local clum = cur_c:getColor8().a
+                    local cur_dist = is_dark and (clum - bg_lum) or (bg_lum - clum)
+
+                    local eff_dist = 0
+                    if cur_dist >= NOISE_FLOOR then
+                        eff_dist = cur_dist * gain
+                    end
+                    if x > x0 then
+                        local left_c = bb:getPixel(x - 1, y)
+                        local llum = left_c:getColor8().a
+                        local left_dist = is_dark and (llum - bg_lum) or (bg_lum - llum)
+                        if left_dist >= NOISE_FLOOR then
+                            local sh_dist = left_dist * shift
+                            if sh_dist > eff_dist then
+                                eff_dist = sh_dist
+                            end
+                        end
+                    end
+
+                    if eff_dist > 0 then
+                        local alpha = eff_dist * inv_max_ink
+                        if alpha > 1.0 then alpha = 1.0 end
+
+                        local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
+                        local nr = max(0, min(255, floor(bg_r + dr_bg * alpha + 0.5)))
+                        local ng = max(0, min(255, floor(bg_g + dg_bg * alpha + 0.5)))
+                        local nb = max(0, min(255, floor(bg_b + db_bg * alpha + 0.5)))
+
+                        if nr ~= cr or ng ~= cg or nb ~= cb then
+                            if has_alpha then
+                                bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
+                            else
+                                bb:setPixel(x, y, ColorRGB24(nr, ng, nb))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 --- Detect whether drawing operations (darkenRect/lightenRect/paintRect) see a dark background.
 -- Handles Android night mode where canUseCbb() is true despite getInverse() == 1
 -- (CBB operates directly on physical memory without inverting, unlike getPixel()).
@@ -467,10 +836,26 @@ local function detectEffectiveIsDark(bb, bb_w, bb_h)
 end
 
 --- Render subtle/medium/strong background shading over each box.
-local function renderShade(bb, boxes, strength, bb_w, bb_h)
-    local alpha = SHADE_ALPHA[strength]
+local function renderShade(bb, boxes, strength, bb_w, bb_h, opts)
+    local is_rgb = bb:isRGB()
     local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
 
+    if is_rgb and bb.blendRectRGB32 then
+        local preset = resolveColorPreset(opts)
+        local rgb = is_dark and preset.dark or preset.light
+        local alpha = resolveShadeAlpha(strength, opts, true)
+        local shade_color = ColorRGB32(rgb[1], rgb[2], rgb[3], floor(alpha * 255 + 0.5))
+
+        for i = 1, #boxes do
+            local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
+            if x0 then
+                bb:blendRectRGB32(x0, y0, x1 - x0 + 1, y1 - y0 + 1, shade_color)
+            end
+        end
+        return
+    end
+
+    local alpha = resolveShadeAlpha(strength, opts, false)
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
         if x0 then
@@ -486,11 +871,19 @@ local function renderShade(bb, boxes, strength, bb_w, bb_h)
 end
 
 --- Render subtle/medium/strong underline along the bottom of each box.
-local function renderUnderline(bb, boxes, strength, bb_w, bb_h)
-    local params = UNDERLINE_PARAMS[strength]
+local function renderUnderline(bb, boxes, strength, bb_w, bb_h, opts)
+    local params = resolveUnderlineParams(strength, opts)
     local thickness = params.thickness
     local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
-    local color = is_dark and params.dark_color or params.light_color
+    local use_rgb = bb:isRGB() and bb.paintRectRGB32 ~= nil
+    local color
+    if use_rgb then
+        local preset = resolveColorPreset(opts)
+        local rgb = is_dark and preset.dark or preset.light
+        color = ColorRGB32(rgb[1], rgb[2], rgb[3], 0xFF)
+    else
+        color = is_dark and params.dark_color or params.light_color
+    end
 
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
@@ -501,20 +894,311 @@ local function renderUnderline(bb, boxes, strength, bb_w, bb_h)
             if uy < 0 then uy = 0 end
             local uh = min(thickness, bb_h - uy)
             if uh > 0 then
-                bb:paintRect(x0, uy, w, uh, color)
+                if use_rgb then
+                    bb:paintRectRGB32(x0, uy, w, uh, color)
+                else
+                    bb:paintRect(x0, uy, w, uh, color)
+                end
             end
         end
     end
 end
 
-local DialogueRenderer = {}
+--- Resolve the content region [cx0..cx1] x [cy0..cy1] for dim_narration.
+local function resolveContentRect(opts, boxes, bb_w, bb_h)
+    local rect = opts and opts.content_rect
+    if rect then
+        return clampBox(rect, bb_w, bb_h, false)
+    end
+
+    -- Safe default margins avoiding typical header/footer and screen edges
+    local cx0 = floor(bb_w * 0.04)
+    local cx1 = bb_w - 1 - floor(bb_w * 0.04)
+    local cy0 = floor(bb_h * 0.05)
+    local cy1 = bb_h - 1 - floor(bb_h * 0.06)
+
+    -- Ensure all dialogue boxes fit inside the inferred content region
+    for i = 1, #boxes do
+        local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
+        if x0 then
+            if x0 < cx0 then cx0 = x0 end
+            if y0 < cy0 then cy0 = y0 end
+            if x1 > cx1 then cx1 = x1 end
+            if y1 > cy1 then cy1 = y1 end
+        end
+    end
+
+    if cx0 < 0 then cx0 = 0 end
+    if cy0 < 0 then cy0 = 0 end
+    if cx1 >= bb_w then cx1 = bb_w - 1 end
+    if cy1 >= bb_h then cy1 = bb_h - 1 end
+    if cx0 > cx1 or cy0 > cy1 then return nil end
+    return cx0, cy0, cx1, cy1
+end
+
+--- Collect clamped protected rectangles (dialogue boxes + opts.protect_boxes)
+-- that intersect the content region [cx0..cx1] x [cy0..cy1].
+local function collectProtectedBoxes(boxes, protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h)
+    local px0, py0, px1, py1 = {}, {}, {}, {}
+    local count = 0
+    local min_y = cy1 + 1
+    local max_y = cy0 - 1
+
+    local function appendList(list)
+        if type(list) ~= "table" then return end
+        for i = 1, #list do
+            local x0, y0, x1, y1 = clampBox(list[i], bb_w, bb_h, false)
+            if x0 then
+                if x0 < cx0 then x0 = cx0 end
+                if y0 < cy0 then y0 = cy0 end
+                if x1 > cx1 then x1 = cx1 end
+                if y1 > cy1 then y1 = cy1 end
+                if x0 <= x1 and y0 <= y1 then
+                    count = count + 1
+                    px0[count] = x0
+                    py0[count] = y0
+                    px1[count] = x1
+                    py1[count] = y1
+                    if y0 < min_y then min_y = y0 end
+                    if y1 > max_y then max_y = y1 end
+                end
+            end
+        end
+    end
+
+    appendList(boxes)
+    appendList(protect_boxes)
+    return count, px0, py0, px1, py1, min_y, max_y
+end
+
+--- Populate sorted protected X-intervals on scanline y into scratch arrays seg_x0, seg_x1.
+local function collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
+    local n = 0
+    for i = 1, p_count do
+        if py0[i] <= y and y <= py1[i] then
+            local sx0 = px0[i]
+            local sx1 = px1[i]
+            -- Insertion sort by sx0 (typically 1-4 intervals per text line)
+            local j = n
+            while j >= 1 and seg_x0[j] > sx0 do
+                seg_x0[j + 1] = seg_x0[j]
+                seg_x1[j + 1] = seg_x1[j]
+                j = j - 1
+            end
+            seg_x0[j + 1] = sx0
+            seg_x1[j + 1] = sx1
+            n = n + 1
+        end
+    end
+    return n
+end
+
+--- Fast TYPE_BB8 dim_narration path with all 4 rotations and scanline interval skipping.
+local function dimNarrationBB8(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
+    if bb.data == nil then return end
+    local data = ffi.cast(uint8pt, bb.data)
+    local rot = bb:getRotation()
+    local pw = tonumber(bb.w)
+    local ph = tonumber(bb.h)
+    local stride = tonumber(bb.stride)
+
+    local bg = detectBackgroundBB8(data, rot, pw, ph, stride, bb_w, bb_h)
+    local dim_lut = getDimLUT(strength, bg, opts)
+
+    local p_count, px0, py0, px1, py1, min_py, max_py = collectProtectedBoxes(
+        boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h
+    )
+
+    local row_base, step_x, step_y = getBB8Traversal(rot, pw, ph, stride, cx0, cy0)
+    local seg_x0, seg_x1 = {}, {}
+
+    for y = cy0, cy1 do
+        local seg_n = 0
+        if y >= min_py and y <= max_py then
+            seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
+        end
+
+        if seg_n == 0 then
+            local idx = row_base
+            for _ = cx0, cx1 do
+                local cur = data[idx]
+                local nv = dim_lut[cur]
+                if nv ~= cur then
+                    data[idx] = nv
+                end
+                idx = idx + step_x
+            end
+        else
+            local cursor = cx0
+            for k = 1, seg_n do
+                local sx0 = seg_x0[k]
+                local sx1 = seg_x1[k]
+                if sx0 > cursor then
+                    local idx = row_base + (cursor - cx0) * step_x
+                    for _ = cursor, sx0 - 1 do
+                        local cur = data[idx]
+                        local nv = dim_lut[cur]
+                        if nv ~= cur then
+                            data[idx] = nv
+                        end
+                        idx = idx + step_x
+                    end
+                end
+                if sx1 + 1 > cursor then
+                    cursor = sx1 + 1
+                end
+            end
+            if cursor <= cx1 then
+                local idx = row_base + (cursor - cx0) * step_x
+                for _ = cursor, cx1 do
+                    local cur = data[idx]
+                    local nv = dim_lut[cur]
+                    if nv ~= cur then
+                        data[idx] = nv
+                    end
+                    idx = idx + step_x
+                end
+            end
+        end
+
+        row_base = row_base + step_y
+    end
+end
+
+--- Generic dim_narration path for BB4, BB8A, and RGB buffers.
+local function dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
+    local is_rgb = bb:isRGB()
+    local bb_type = bb:getType()
+
+    local p_count, px0, py0, px1, py1, min_py, max_py = collectProtectedBoxes(
+        boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h
+    )
+    local seg_x0, seg_x1 = {}, {}
+
+    if not is_rgb then
+        local bg = detectBackgroundGeneric(bb, bb_w, bb_h, false)
+        local dim_lut = getDimLUT(strength, bg, opts)
+        local has_alpha = (bb_type == TYPE_BB8A)
+
+        local function dimGraySpan(y, x_start, x_end)
+            for x = x_start, x_end do
+                local cur_c = bb:getPixel(x, y)
+                local cur = cur_c:getColor8().a
+                local nv = dim_lut[cur]
+                if nv ~= cur then
+                    if has_alpha then
+                        bb:setPixel(x, y, Color8A(nv, cur_c:getAlpha()))
+                    else
+                        bb:setPixel(x, y, Color8(nv))
+                    end
+                end
+            end
+        end
+
+        for y = cy0, cy1 do
+            local seg_n = 0
+            if y >= min_py and y <= max_py then
+                seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
+            end
+            if seg_n == 0 then
+                dimGraySpan(y, cx0, cx1)
+            else
+                local cursor = cx0
+                for k = 1, seg_n do
+                    local sx0 = seg_x0[k]
+                    local sx1 = seg_x1[k]
+                    if sx0 > cursor then
+                        dimGraySpan(y, cursor, sx0 - 1)
+                    end
+                    if sx1 + 1 > cursor then
+                        cursor = sx1 + 1
+                    end
+                end
+                if cursor <= cx1 then
+                    dimGraySpan(y, cursor, cx1)
+                end
+            end
+        end
+        return
+    end
+
+    -- RGB buffers (RGB16, RGB24, RGB32): blend ink channels toward detected background RGB
+    local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
+    local is_dark = bg_lum < 128
+    local keep = 1.0 - resolveDimFactor(strength, opts)
+    local has_alpha = (bb_type == TYPE_BBRGB32)
+
+    local function dimRGBSpan(y, x_start, x_end)
+        for x = x_start, x_end do
+            local cur_c = bb:getPixel(x, y)
+            local clum = cur_c:getColor8().a
+            local d = is_dark and (clum - bg_lum) or (bg_lum - clum)
+            if d >= NOISE_FLOOR then
+                local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
+                local nr = max(0, min(255, bg_r + floor((cr - bg_r) * keep + 0.5)))
+                local ng = max(0, min(255, bg_g + floor((cg - bg_g) * keep + 0.5)))
+                local nb = max(0, min(255, bg_b + floor((cb - bg_b) * keep + 0.5)))
+                if nr ~= cr or ng ~= cg or nb ~= cb then
+                    if has_alpha then
+                        bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
+                    else
+                        bb:setPixel(x, y, ColorRGB24(nr, ng, nb))
+                    end
+                end
+            end
+        end
+    end
+
+    for y = cy0, cy1 do
+        local seg_n = 0
+        if y >= min_py and y <= max_py then
+            seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
+        end
+        if seg_n == 0 then
+            dimRGBSpan(y, cx0, cx1)
+        else
+            local cursor = cx0
+            for k = 1, seg_n do
+                local sx0 = seg_x0[k]
+                local sx1 = seg_x1[k]
+                if sx0 > cursor then
+                    dimRGBSpan(y, cursor, sx0 - 1)
+                end
+                if sx1 + 1 > cursor then
+                    cursor = sx1 + 1
+                end
+            end
+            if cursor <= cx1 then
+                dimRGBSpan(y, cursor, cx1)
+            end
+        end
+    end
+end
+
+local function renderDimNarration(bb, boxes, strength, bb_w, bb_h, opts)
+    local cx0, cy0, cx1, cy1 = resolveContentRect(opts, boxes, bb_w, bb_h)
+    if not cx0 then return end
+
+    if bb:getType() == TYPE_BB8 then
+        dimNarrationBB8(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
+    else
+        dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
+    end
+end
+
+local DialogueRenderer = {
+    COLOR_PRESETS = COLOR_PRESETS,
+    EMBOLDEN_PARAMS = EMBOLDEN_PARAMS,
+    STRENGTH_PRESETS = EMBOLDEN_PARAMS,
+}
 
 --- Render dialogue highlight boxes onto a KOReader Blitbuffer.
 -- @param bb Blitbuffer target buffer
 -- @param boxes table array of { x = number, y = number, w = number, h = number }
--- @param style string "embolden" | "shade" | "underline"
--- @param strength string "subtle" | "medium" | "strong"
-function DialogueRenderer.renderBoxes(bb, boxes, style, strength)
+-- @param style string "embolden" | "tint" | "tint_embolden" | "shade" | "underline" | "dim_narration"
+-- @param strength string "subtle" | "medium" | "strong" | "custom"
+-- @param opts table|nil optional { color_preset, custom_gain, custom_shift, content_rect, protect_boxes }
+function DialogueRenderer.renderBoxes(bb, boxes, style, strength, opts)
     if not bb or type(boxes) ~= "table" or #boxes == 0 then
         return
     end
@@ -529,15 +1213,17 @@ function DialogueRenderer.renderBoxes(bb, boxes, style, strength)
     strength = normalizeStrength(strength)
 
     if style == "embolden" then
-        if bb:getType() == TYPE_BB8 then
-            emboldenBB8(bb, boxes, strength, bb_w, bb_h)
-        else
-            emboldenGeneric(bb, boxes, strength, bb_w, bb_h)
-        end
+        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+    elseif style == "tint" then
+        renderTint(bb, boxes, strength, bb_w, bb_h, opts)
+    elseif style == "tint_embolden" then
+        renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
     elseif style == "shade" then
-        renderShade(bb, boxes, strength, bb_w, bb_h)
+        renderShade(bb, boxes, strength, bb_w, bb_h, opts)
     elseif style == "underline" then
-        renderUnderline(bb, boxes, strength, bb_w, bb_h)
+        renderUnderline(bb, boxes, strength, bb_w, bb_h, opts)
+    elseif style == "dim_narration" then
+        renderDimNarration(bb, boxes, strength, bb_w, bb_h, opts)
     end
 end
 
