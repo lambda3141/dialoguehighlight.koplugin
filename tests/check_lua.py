@@ -308,7 +308,9 @@ def check_contracts(root: Path) -> List[str]:
     meta_path = root / "_meta.lua"
     if meta_path.exists():
         meta_text = meta_path.read_text(encoding="utf-8")
-        for needle in ('version = "0.2.0"', "fullname", "description"):
+        if not re.search(r'^\s*version\s*=\s*"\d+\.\d+\.\d+"', meta_text, re.MULTILINE):
+            errors.append('_meta.lua: missing expected semver metadata field (version = "X.Y.Z")')
+        for needle in ("fullname", "description"):
             if needle not in meta_text:
                 errors.append(f"_meta.lua: missing expected metadata field ({needle})")
         if re.search(r'^\s*name\s*=', meta_text, re.MULTILINE):

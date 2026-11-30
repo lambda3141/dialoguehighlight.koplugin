@@ -2,6 +2,12 @@
 
 All notable changes to `dialoguehighlight.koplugin` are documented in this file.
 
+## [0.2.1] - 2026-11-30
+
+### Fixed
+- **Mid-paragraph multi-paragraph English dialogue**: Split `multiparagraph_english` in `dialogue_finder.lua` so unclosed curly opening quotes (`“[^“”\r\n]+$`) run in the inline pass and match both paragraph-start and mid-paragraph continuations (for example, `“First clause,” she says. “Long speech continuing across paragraphs.`), while keeping symmetric straight double quotes `^`-anchored.
+- Added regression test coverage in `tests/test_quotes.py` for mid-paragraph unclosed curly dialogue after dialogue tags and narration.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

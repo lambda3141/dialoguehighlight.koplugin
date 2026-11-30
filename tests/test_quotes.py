@@ -322,6 +322,30 @@ class TestDialogueQuotes(unittest.TestCase):
             ],
         )
 
+    def test_multiparagraph_english_mid_paragraph_after_tag(self) -> None:
+        self.assertIn("multiparagraph_english", LUA_PATTERNS)
+        cfg = dict(self.default_cfg, multiparagraph_english=True, quotation_dash=True)
+        paragraphs = [
+            (
+                f"{LDQUO}To begin with,{RDQUO} she says. "
+                f"{LDQUO}The rest of this speech{EMDASH}with an inline dash{EMDASH}continues past the paragraph break."
+            ),
+            f"{LDQUO}And finishes in the next paragraph.{RDQUO}",
+            f"He paused. {LDQUO}Another speech starting after narration without closing.",
+            f"{LDQUO}Done.{RDQUO}",
+        ]
+        spans = crengine_find_paragraphs(paragraphs, cfg)
+        self.assertEqual(
+            spans,
+            [
+                f"{LDQUO}To begin with,{RDQUO}",
+                f"{LDQUO}The rest of this speech{EMDASH}with an inline dash{EMDASH}continues past the paragraph break.",
+                f"{LDQUO}And finishes in the next paragraph.{RDQUO}",
+                f"{LDQUO}Another speech starting after narration without closing.",
+                f"{LDQUO}Done.{RDQUO}",
+            ],
+        )
+
     def test_multiparagraph_english_straight_double(self) -> None:
         self.assertIn("multiparagraph_english", LUA_PATTERNS)
         cfg = dict(self.default_cfg, multiparagraph_english=True)

@@ -52,9 +52,17 @@ local QUOTE_PATTERNS = {
     curly_single = "\226\128\152(?:[^\226\128\152\226\128\153]|\226\128\153(?=[^\\s.,;:!?\\)\\]\226\128\166\226\128\148\226\128\147]))+\226\128\153",
     -- Paragraph-leading em-dash (U+2014 —) or horizontal bar (U+2015 ―) with text
     quotation_dash = "^[^\\S\\r\\n]*[\226\128\148\226\128\149][ \\t\194\160\226\128\137\226\128\175\226\128\148\226\128\149]*[^\\s\226\128\148\226\128\149][^\\r\\n]*$",
-    -- Paragraph-opening U+201C “ or straight " with no closing quote in paragraph
-    multiparagraph_english = '^[^\\S\\r\\n]*(?:\226\128\156[^\226\128\156\226\128\157\\r\\n]+|"[^"\\r\\n]+)$',
+    -- Unclosed U+201C “ (paragraph-start or mid-paragraph, e.g. after a dialogue tag)
+    -- or paragraph-opening straight " with no closing quote in that paragraph
+    multiparagraph_english = '\226\128\156[^\226\128\156\226\128\157\\r\\n]+$|^[^\\S\\r\\n]*"[^"\\r\\n]+$',
 }
+
+-- Split patterns for multiparagraph_english so the asymmetric curly opening quote
+-- runs in the inline pass (matching both paragraph-start and mid-paragraph unclosed
+-- quotes like “Hello,” she says. “Long speech...) while the symmetric straight quote
+-- remains strictly ^-anchored at offset 0 of each rendered block.
+local MULTIPARAGRAPH_CURLY_PATTERN = "\226\128\156[^\226\128\156\226\128\157\\r\\n]+$"
+local MULTIPARAGRAPH_STRAIGHT_PATTERN = '^[^\\S\\r\\n]*"[^"\\r\\n]+$'
 
 -- Literal quote characters per style used for fast visible-text pre-filtering
 -- before invoking CREngine's full-document regex search.
@@ -117,11 +125,13 @@ local function buildPatternsAndKey(quote_cfg)
     for i = 1, #QUOTE_KEYS do
         local k = QUOTE_KEYS[i]
         if quote_cfg[k] then
-            local pat = QUOTE_PATTERNS[k]
-            if ANCHORED_QUOTE_KEYS[k] then
-                anchored_parts[#anchored_parts + 1] = pat
+            if k == "multiparagraph_english" then
+                inline_parts[#inline_parts + 1] = MULTIPARAGRAPH_CURLY_PATTERN
+                anchored_parts[#anchored_parts + 1] = MULTIPARAGRAPH_STRAIGHT_PATTERN
+            elseif ANCHORED_QUOTE_KEYS[k] then
+                anchored_parts[#anchored_parts + 1] = QUOTE_PATTERNS[k]
             else
-                inline_parts[#inline_parts + 1] = pat
+                inline_parts[#inline_parts + 1] = QUOTE_PATTERNS[k]
             end
             key_parts[i] = "1"
         else
