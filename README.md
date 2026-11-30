@@ -2,6 +2,19 @@
 
 **Version 0.2.0** — A KOReader plugin that visually distinguishes spoken dialogue in reflowable ebooks without altering the book file or breaking reflow.
 
+## Previews (Simulated Renders)
+
+### Embolden (e-ink)
+![Embolden comparison across Light, Sepia, and Dark modes](docs/preview-embolden.png)
+
+### RGB Text Tint Presets (Light & Dark Modes)
+![RGB text tint presets in Light mode](docs/preview-tint-light.png)
+
+![RGB text tint presets in Dark mode](docs/preview-tint-dark.png)
+
+### Dim Narration (Dialogue, Saved Highlights & Footer Protected)
+![Dim narration comparison across Light, Sepia, and Dark modes](docs/preview-dim-narration.png)
+
 ## Features
 
 - **Six visual styles:**
