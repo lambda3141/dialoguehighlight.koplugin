@@ -28,8 +28,26 @@ jobs:
           (cd build && zip -r ../dialoguehighlight.koplugin.zip dialoguehighlight.koplugin)
           unzip -l dialoguehighlight.koplugin.zip
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          match = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
+          notes = match.group(1).strip() if match else f"Release {tag}."
+          pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(notes)
+          EOF
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dialoguehighlight.koplugin.zip
-          generate_release_notes: true
+          body_path: release_notes.md
+          generate_release_notes: false
