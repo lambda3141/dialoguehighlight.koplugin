@@ -337,6 +337,7 @@ def check_contracts(root: Path) -> List[str]:
             "onSaveSettings",
             "tint_embolden",
             "dim_narration",
+            "dim_dialogue",
             "quotation_dash",
             "multiparagraph_english",
             "color_preset",

@@ -2,6 +2,11 @@
 
 All notable changes to `dialoguehighlight.koplugin` are documented in this file.
 
+## [0.2.2] - 2026-12-01
+
+### Added
+- **Dim dialogue (`dim_dialogue`)**: Inverse of `Dim narration` — softens spoken dialogue toward the background while keeping narration and saved highlights at full contrast, with a fast `TYPE_BB8` FFI path across all 4 rotations and a generic fallback for BB4/BB8A/RGB buffers. Included in the Style menu and `cycle_dialogue_highlight_style` Dispatcher action.
+
 ## [0.2.1] - 2026-11-30
 
 ### Fixed

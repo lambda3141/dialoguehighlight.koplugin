@@ -1228,6 +1228,112 @@ local function renderDimNarration(bb, boxes, strength, bb_w, bb_h, opts)
     end
 end
 
+--- Fast TYPE_BB8 dim_dialogue path: softens ink inside dialogue boxes toward background.
+local function dimDialogueBB8(bb, boxes, strength, bb_w, bb_h, opts)
+    if bb.data == nil then return end
+    local data = ffi.cast(uint8pt, bb.data)
+    local rot = bb:getRotation()
+    local pw = tonumber(bb.w)
+    local ph = tonumber(bb.h)
+    local stride = tonumber(bb.stride)
+
+    local bg = detectBackgroundBB8(data, rot, pw, ph, stride, bb_w, bb_h)
+    local dim_lut = getDimLUT(strength, bg, opts)
+
+    for i = 1, #boxes do
+        local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
+        if x0 then
+            local box_w = x1 - x0 + 1
+            local box_h = y1 - y0 + 1
+            local row_base, step_x, step_y = getBB8Traversal(rot, pw, ph, stride, x0, y0)
+            for _ = 1, box_h do
+                local idx = row_base
+                for _ = 1, box_w do
+                    local cur = data[idx]
+                    local nv = dim_lut[cur]
+                    if nv ~= cur then
+                        data[idx] = nv
+                    end
+                    idx = idx + step_x
+                end
+                row_base = row_base + step_y
+            end
+        end
+    end
+end
+
+--- Generic dim_dialogue path for BB4, BB8A, and RGB buffers.
+local function dimDialogueGeneric(bb, boxes, strength, bb_w, bb_h, opts)
+    local is_rgb = bb:isRGB()
+    local bb_type = bb:getType()
+
+    if not is_rgb then
+        local bg = detectBackgroundGeneric(bb, bb_w, bb_h, false)
+        local dim_lut = getDimLUT(strength, bg, opts)
+        local has_alpha = (bb_type == TYPE_BB8A)
+
+        for i = 1, #boxes do
+            local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
+            if x0 then
+                for y = y0, y1 do
+                    for x = x0, x1 do
+                        local cur_c = bb:getPixel(x, y)
+                        local cur = cur_c:getColor8().a
+                        local nv = dim_lut[cur]
+                        if nv ~= cur then
+                            if has_alpha then
+                                bb:setPixel(x, y, Color8A(nv, cur_c:getAlpha()))
+                            else
+                                bb:setPixel(x, y, Color8(nv))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return
+    end
+
+    local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
+    local is_dark = bg_lum < 128
+    local keep = 1.0 - resolveDimFactor(strength, opts)
+    local has_alpha = (bb_type == TYPE_BBRGB32)
+
+    for i = 1, #boxes do
+        local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
+        if x0 then
+            for y = y0, y1 do
+                for x = x0, x1 do
+                    local cur_c = bb:getPixel(x, y)
+                    local clum = cur_c:getColor8().a
+                    local d = is_dark and (clum - bg_lum) or (bg_lum - clum)
+                    if d >= NOISE_FLOOR then
+                        local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
+                        local nr = max(0, min(255, bg_r + floor((cr - bg_r) * keep + 0.5)))
+                        local ng = max(0, min(255, bg_g + floor((cg - bg_g) * keep + 0.5)))
+                        local nb = max(0, min(255, bg_b + floor((cb - bg_b) * keep + 0.5)))
+                        if nr ~= cr or ng ~= cg or nb ~= cb then
+                            if has_alpha then
+                                bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
+                            else
+                                bb:setPixel(x, y, ColorRGB24(nr, ng, nb))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function renderDimDialogue(bb, boxes, strength, bb_w, bb_h, opts)
+    if bb:getType() == TYPE_BB8 then
+        dimDialogueBB8(bb, boxes, strength, bb_w, bb_h, opts)
+    else
+        dimDialogueGeneric(bb, boxes, strength, bb_w, bb_h, opts)
+    end
+end
+
 local DialogueRenderer = {
     COLOR_PRESETS = COLOR_PRESETS,
     EMBOLDEN_PARAMS = EMBOLDEN_PARAMS,
@@ -1237,7 +1343,7 @@ local DialogueRenderer = {
 --- Render dialogue highlight boxes onto a KOReader Blitbuffer.
 -- @param bb Blitbuffer target buffer
 -- @param boxes table array of { x = number, y = number, w = number, h = number }
--- @param style string "embolden" | "tint" | "tint_embolden" | "shade" | "underline" | "dim_narration"
+-- @param style string "embolden" | "tint" | "tint_embolden" | "shade" | "underline" | "dim_narration" | "dim_dialogue"
 -- @param strength string "subtle" | "medium" | "strong" | "custom"
 -- @param opts table|nil optional { color_preset, custom_gain, custom_shift, content_rect, protect_boxes }
 function DialogueRenderer.renderBoxes(bb, boxes, style, strength, opts)
@@ -1266,6 +1372,8 @@ function DialogueRenderer.renderBoxes(bb, boxes, style, strength, opts)
         renderUnderline(bb, boxes, strength, bb_w, bb_h, opts)
     elseif style == "dim_narration" then
         renderDimNarration(bb, boxes, strength, bb_w, bb_h, opts)
+    elseif style == "dim_dialogue" then
+        renderDimDialogue(bb, boxes, strength, bb_w, bb_h, opts)
     end
 end
 

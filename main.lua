@@ -22,6 +22,7 @@ local VALID_STYLES = {
     shade = true,
     underline = true,
     dim_narration = true,
+    dim_dialogue = true,
 }
 
 local STYLE_ORDER = {
@@ -31,6 +32,7 @@ local STYLE_ORDER = {
     "shade",
     "underline",
     "dim_narration",
+    "dim_dialogue",
 }
 
 local STYLE_LABELS = {
@@ -40,6 +42,7 @@ local STYLE_LABELS = {
     shade = _("Background shade"),
     underline = _("Underline"),
     dim_narration = _("Dim narration"),
+    dim_dialogue = _("Dim dialogue"),
 }
 
 local VALID_STRENGTHS = {
@@ -530,6 +533,12 @@ function DialogueHighlight:addToMainMenu(menu_items)
             radio = true,
             checked_func = function() return self.style == "dim_narration" end,
             callback = function() self:setStyle("dim_narration") end,
+        },
+        {
+            text = STYLE_LABELS.dim_dialogue,
+            radio = true,
+            checked_func = function() return self.style == "dim_dialogue" end,
+            callback = function() self:setStyle("dim_dialogue") end,
         },
     }
 
