@@ -224,21 +224,57 @@ local function isSelectionOrSearchActive(ui)
     return false
 end
 
+local INLINE_WRAPPER_TAGS = {
+    a = true,
+    b = true,
+    cite = true,
+    em = true,
+    i = true,
+    q = true,
+    small = true,
+    span = true,
+    strong = true,
+    sub = true,
+    sup = true,
+    u = true,
+}
+
+local function isMidParagraphStart(pos0)
+    if type(pos0) ~= "string" or pos0 == "" then
+        return true
+    end
+    local offset = pos0:match("%.([0-9]+)$")
+    if offset and tonumber(offset) > 0 then
+        return true
+    end
+    local text_idx = pos0:match("text%(%)%[(%d+)%]%.0$")
+    if text_idx and tonumber(text_idx) > 1 then
+        return true
+    end
+    local parent_tag = pos0:match("/([a-zA-Z]+)%[?%d*%]?/text%(%)%[?%d*%]?%.0$")
+    if parent_tag and INLINE_WRAPPER_TAGS[parent_tag:lower()] then
+        return true
+    end
+    return false
+end
+
 local function getVisiblePageText(raw_doc, ui, view)
     if not raw_doc.getTextFromPositions then
-        return nil -- cannot pre-filter; caller falls back conservatively
+        return nil, nil -- cannot pre-filter; caller falls back conservatively
     end
     local w = (view and view.dimen and view.dimen.w) or (ui.dimen and ui.dimen.w) or 0
     local h = (view and view.dimen and view.dimen.h) or (ui.dimen and ui.dimen.h) or 0
     if w <= 0 or h <= 0 then
-        return nil
+        return nil, nil
     end
-    -- drawSelection=false, drawSegmentedSelection=false leaves CREngine selection untouched
+    -- cre.cpp:getTextFromPositions unconditionally calls tv->selectRange(r) even when
+    -- drawSelection=false, so always clearSelection() immediately afterward.
     local ok, text_range = pcall(raw_doc.getTextFromPositions, raw_doc, 0, 0, w, h, false, false)
+    pcall(raw_doc.clearSelection, raw_doc)
     if not ok or type(text_range) ~= "table" or type(text_range.text) ~= "string" then
-        return nil
+        return nil, nil
     end
-    return text_range.text
+    return text_range.text, text_range.pos0
 end
 
 local function skipLeadingHorizontalSpace(s, pos, limit)
@@ -356,21 +392,33 @@ local function hasClosingCurlySingleQuote(text)
             return true
         end
         local b1 = text:byte(nxt)
-        -- Whitespace or ASCII closing punctuation: . , ; : ! ? ) ] "
+        -- Whitespace or ASCII closing punctuation: . , ; : ! ? ) ] } "
         if b1 == 32 or b1 == 9 or b1 == 10 or b1 == 13
             or b1 == 46 or b1 == 44 or b1 == 59 or b1 == 58
-            or b1 == 33 or b1 == 63 or b1 == 41 or b1 == 93 or b1 == 34
+            or b1 == 33 or b1 == 63 or b1 == 41 or b1 == 93 or b1 == 125 or b1 == 34
         then
             return true
         end
-        -- UTF-8 ellipsis (…), em-dash (—), en-dash (–), or NBSP
-        if b1 == 194 and nxt + 1 <= len and text:byte(nxt + 1) == 160 then
-            return true
-        elseif b1 == 226 and nxt + 2 <= len and text:byte(nxt + 1) == 128 then
-            local b3 = text:byte(nxt + 2)
-            if b3 == 166 or b3 == 148 or b3 == 147 then
+        -- UTF-8 NBSP (U+00A0) or closing guillemet (»)
+        if b1 == 194 and nxt + 1 <= len then
+            local b2 = text:byte(nxt + 1)
+            if b2 == 160 or b2 == 187 then
                 return true
             end
+        elseif b1 == 226 and nxt + 2 <= len and text:byte(nxt + 1) == 128 then
+            local b3 = text:byte(nxt + 2)
+            -- Unicode spaces U+2000..U+200A, U+202F; en-dash (–), em-dash (—),
+            -- closing double quote (”), ellipsis (…)
+            if (b3 >= 128 and b3 <= 138)
+                or b3 == 147 or b3 == 148 or b3 == 157 or b3 == 166 or b3 == 175
+            then
+                return true
+            end
+        elseif b1 == 227 and nxt + 2 <= len
+            and text:byte(nxt + 1) == 128 and text:byte(nxt + 2) == 128
+        then
+            -- U+3000 ideographic space
+            return true
         end
         search_from = e + 1
     end
@@ -504,11 +552,18 @@ local function safeFindText(raw_doc, pattern, origin, reverse)
     -- Always clear CREngine's internal selection and regex error state
     -- immediately, bypassing CreDocument's add_buffer_trash wrapper.
     pcall(raw_doc.clearSelection, raw_doc)
+    local regex_err = false
     if raw_doc.getAndClearRegexSearchError then
-        pcall(raw_doc.getAndClearRegexSearchError, raw_doc)
+        local ok_err, code = pcall(raw_doc.getAndClearRegexSearchError, raw_doc)
+        if ok_err and type(code) == "number" and code ~= 0 then
+            regex_err = true
+            logger.warn("DialogueFinder: regex search error code:", code)
+        end
     end
-    if not ok then
-        logger.warn("DialogueFinder: raw findText failed:", res)
+    if not ok or regex_err then
+        if not ok then
+            logger.warn("DialogueFinder: raw findText failed:", res)
+        end
         return nil, false
     end
     return res, true
@@ -845,6 +900,9 @@ function DialogueFinder:_storePageCache(page, boxes)
             self._page_boxes[evict] = nil
             self._scanned_pages[evict] = nil
             self._carryover[evict] = nil
+            if evict > 1 then
+                self._scanned_pages[evict - 1] = nil
+            end
         end
     end
     self._page_boxes[page] = boxes
@@ -924,13 +982,20 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
             or view_bottom > self._scroll_win_bottom
 
         if need_rescan then
-            local page_text = getVisiblePageText(raw_doc, ui, view)
+            local page_text, page_pos0 = getVisiblePageText(raw_doc, ui, view)
             local info = analyzeVisibleText(page_text, quote_cfg)
-            local run_inline = inline_pattern ~= nil and (info.inline_open or info.inline_close)
-            local run_dash = dash_pattern ~= nil and info.dash_line
-            local run_mp_straight = mp_straight_pattern ~= nil and info.mp_straight_line
+            local mid_para = (page_text ~= nil and page_text ~= "" and isMidParagraphStart(page_pos0))
+            local run_inline_fwd = inline_pattern ~= nil and (info.inline_open or info.inline_close)
+            local run_inline_back = run_inline_fwd or (inline_pattern ~= nil and mid_para and quote_cfg.multiparagraph_english)
+            local run_dash_fwd = dash_pattern ~= nil and info.dash_line
+            local run_dash_back = run_dash_fwd or (dash_pattern ~= nil and mid_para)
+            local run_mp_straight_fwd = mp_straight_pattern ~= nil and info.mp_straight_line
+            local run_mp_straight_back = run_mp_straight_fwd or (mp_straight_pattern ~= nil and mid_para)
 
-            if not run_inline and not run_dash and not run_mp_straight then
+            if not run_inline_fwd and not run_inline_back
+                and not run_dash_fwd and not run_dash_back
+                and not run_mp_straight_fwd and not run_mp_straight_back
+            then
                 self._scroll_pos = cur_pos
                 self._scroll_boxes = {}
                 return {}
@@ -956,16 +1021,22 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                 end
             end
 
-            if run_inline then
+            if run_inline_fwd then
                 collectRaw(safeFindText(raw_doc, inline_pattern, 0, false))
+            end
+            if run_inline_back then
                 collectRaw(safeFindText(raw_doc, inline_pattern, 1, true))
             end
-            if run_dash then
+            if run_dash_fwd then
                 collectRaw(safeFindText(raw_doc, dash_pattern, 0, false))
+            end
+            if run_dash_back then
                 collectRaw(safeFindText(raw_doc, dash_pattern, 1, true))
             end
-            if run_mp_straight then
+            if run_mp_straight_fwd then
                 collectRaw(safeFindText(raw_doc, mp_straight_pattern, 0, false))
+            end
+            if run_mp_straight_back then
                 collectRaw(safeFindText(raw_doc, mp_straight_pattern, 1, true))
             end
 
@@ -1020,13 +1091,14 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
     -- Only query visible page text when at least one enabled pass is not already
     -- prefetched or a backward scan may be needed (e.g. random page jump).
     local page_text = nil
+    local page_pos0 = nil
     local info = nil
     if (not inline_prefetched)
         or (not dash_prefetched)
         or (not mp_straight_prefetched)
         or need_backward_check
     then
-        page_text = getVisiblePageText(raw_doc, ui, view)
+        page_text, page_pos0 = getVisiblePageText(raw_doc, ui, view)
         info = analyzeVisibleText(page_text, quote_cfg)
     end
 
@@ -1107,15 +1179,25 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                                     end_page = p1,
                                 }
                                 parsed_spans[#parsed_spans + 1] = span
-                                if p0 <= max_visible_page and p1 >= cur_page then
-                                    collectRange(r_start, r_end, p0, p1)
-                                end
                             end
                         end
                     end
                 end
             end
-            self:_recordLookahead(pass_id, parsed_spans, raw_count, ok, cur_page, max_visible_page, max_start_page)
+            -- Filter overlapping offs++ / multi-style spans across the full lookahead
+            -- window BEFORE bucketing into _page_spans, so spurious cross-page overlaps
+            -- (e.g. straight-quote inter-dialogue text) can never leak onto prefetched pages.
+            local spans_to_cache = parsed_spans
+            if pass_id == "inline" and #parsed_spans > 1 and not isInlineOverlapFree(quote_cfg, nil) then
+                spans_to_cache = filterOverlappingRanges(raw_doc, parsed_spans)
+            end
+            for i = 1, #spans_to_cache do
+                local span = spans_to_cache[i]
+                if span.start_page <= max_visible_page and span.end_page >= cur_page then
+                    collectRange(span.start, span["end"], span.start_page, span.end_page)
+                end
+            end
+            self:_recordLookahead(pass_id, spans_to_cache, raw_count, ok, cur_page, max_visible_page, max_start_page)
         end
         if #candidate_ranges > before then
             passes_with_matches = passes_with_matches + 1
@@ -1149,13 +1231,14 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                     end
                 end
             end
-            if inline_pattern and (info.inline_open or info.inline_close) then
+            local mid_para = (page_text ~= nil and page_text ~= "" and isMidParagraphStart(page_pos0))
+            if inline_pattern and (info.inline_open or info.inline_close or (mid_para and quote_cfg.multiparagraph_english)) then
                 collectBackward(safeFindText(raw_doc, inline_pattern, 1, true))
             end
-            if dash_pattern and info.dash_line then
+            if dash_pattern and (info.dash_line or mid_para) then
                 collectBackward(safeFindText(raw_doc, dash_pattern, 1, true))
             end
-            if mp_straight_pattern and info.mp_straight_line then
+            if mp_straight_pattern and (info.mp_straight_line or mid_para) then
                 collectBackward(safeFindText(raw_doc, mp_straight_pattern, 1, true))
             end
         end

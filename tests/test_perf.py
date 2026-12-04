@@ -432,10 +432,13 @@ class LookaheadPrefilterFinder:
                             horizon_end = max_start_page - 1
                         else:
                             horizon_end = max_vis
+                        # Filter overlapping offs++ / multi-style spans across the full window
+                        # BEFORE bucketing into _page_spans (mirrors dialogue_finder.lua).
+                        clean_fwd = filter_overlapping_hits(fwd)
                         for p in range(cur_page, horizon_end + 1):
                             self._prefetched_inline.add(p)
                             self._page_spans.setdefault(p, [])
-                        for h in fwd:
+                        for h in clean_fwd:
                             for p in range(h.start_page, h.end_page + 1):
                                 if cur_page <= p <= horizon_end:
                                     self._page_spans.setdefault(p, []).append(h)
@@ -1012,9 +1015,9 @@ class TestStaticContractsV023(unittest.TestCase):
             "dialogue_renderer.lua: expected require('bit') for 4-byte BB8 background skip",
         )
         self.assertIn(
-            "bit.bor",
+            "0x01010101",
             src,
-            "dialogue_renderer.lua: expected bit.bor for 4-byte bg_u32 construction",
+            "dialogue_renderer.lua: expected unsigned bg * 0x01010101 for 4-byte bg_u32 construction",
         )
         self.assertIsNotNone(
             re.search(r"uint32_t\s*\*", src),
@@ -1247,6 +1250,32 @@ class TestFinderPrefilterAndLookahead(unittest.TestCase):
                 ref_finder.get_spans_for_pages(engine_ref, [p], cfg),
                 f"Random jump diverged on page {p}",
             )
+
+    def test_cross_page_straight_quote_lookahead_no_overlap_corruption(self) -> None:
+        """Regression test: spurious offs++ straight-quote overlap must not poison prefetched page 2."""
+        # Paragraph spanning page 1 -> page 2: '"Wait," she said. "Don\'t go."'
+        # plus a quote on page 3 so page 2 is prefetched on the page 1 scan.
+        blocks = [
+            Block(1, 1, 2, 950, '"Wait," she said. "Don\'t go."'),
+            Block(2, 3, 3, 2200, '"We will meet at dawn."'),
+        ]
+        engine_ref = MockCREngine(blocks, num_pages=4)
+        engine_opt = MockCREngine(blocks, num_pages=4)
+        cfg = {"curly_double": True, "straight_double": True}
+
+        ref_finder = ReferenceUncachedFinder(max_hits=2048)
+        opt_finder = LookaheadPrefilterFinder(max_hits=256)
+
+        p1_opt = opt_finder.get_spans_for_pages(engine_opt, [1], cfg)
+        p1_ref = ref_finder.get_spans_for_pages(engine_ref, [1], cfg)
+        self.assertEqual(p1_opt, p1_ref)
+
+        p2_opt = opt_finder.get_spans_for_pages(engine_opt, [2], cfg)
+        p2_ref = ref_finder.get_spans_for_pages(engine_ref, [2], cfg)
+        self.assertEqual(p2_opt, p2_ref)
+        texts = [h.text for h in p2_opt]
+        self.assertIn('"Don\'t go."', texts)
+        self.assertNotIn('" she said. "', texts)
 
     def test_prefetched_page_still_detects_quotation_dash_and_straight_mp(self) -> None:
         blocks = [
