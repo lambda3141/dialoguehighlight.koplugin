@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Known KOReader built-in modules that do not live inside the plugin directory.
 KOREADER_MODULES = {
+    "bit",
     "datastorage",
     "device",
     "dispatcher",

@@ -2,6 +2,18 @@
 
 All notable changes to `dialoguehighlight.koplugin` are documented in this file.
 
+## [0.2.3] - 2026-12-04
+
+### Performance
+- **Per-pass Lua pre-filtering**: Pre-filters visible page text in Lua before calling CREngine's `findText`, gating `quotation_dash` and straight-quote `multiparagraph_english` on actual line-leading delimiters and triggering `curly_single` on opening `‘` (U+2018) rather than apostrophe `’` (U+2019), eliminating wasted full-book EOF scans.
+- **3-page lookahead span caching**: Buckets XPointer spans returned across CREngine's 3-page forward search window by page and tracks the verified prefetched horizon, cutting `findText` calls by >= 60% during sequential forward page turns while preserving cross-page quotes, 2-page mode, and random jumps.
+- **Overlap-filter fast skip & `MAX_HITS` cap**: Skips redundant overlap filtering when only a single non-overlapping pass runs and caps `MAX_HITS` at `256` to bound worst-case CREngine scan work.
+- **4-byte BB8 background skip & RGB24/RGB32 FFI fast paths**: Adds alignment-safe 4-byte `uint32_t` background skipping for `dim_narration` on `TYPE_BB8` buffers and direct LuaJIT FFI paths for `TYPE_BBRGB24`/`TYPE_BBRGB32` across `tint`, `tint_embolden`, `dim_narration`, and `dim_dialogue` (preserving night-mode parity across normal, Android, and software-invert RGB devices).
+- **Gated `dim_narration` rect queries in `main.lua`**: Calls `computeContentRect` and `collectProtectBoxes` only when `self.style == "dim_narration"`, avoiding two `pcall` document queries and table allocations on every paint for the other six styles.
+
+### Tests
+- Added `tests/test_perf.py` covering static optimization contracts, CREngine `findText` pre-filter & 3-page lookahead simulation, BB8 4-byte alignment parity, and RGB24/RGB32 night-mode FFI parity.
+
 ## [0.2.2] - 2026-12-01
 
 ### Added
