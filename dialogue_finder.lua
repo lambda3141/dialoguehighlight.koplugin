@@ -49,7 +49,7 @@ local QUOTE_PATTERNS = {
     -- U+300C 「 ... U+300D 」 or U+300E 『 ... U+300F 』
     cjk_brackets = "\227\128\140[^\227\128\140\227\128\141]+\227\128\141|\227\128\142[^\227\128\142\227\128\143]+\227\128\143",
     -- U+2018 ‘ ... U+2019 ’ (tolerating contractions like don’t, C’était)
-    curly_single = "\226\128\152(?:[^\226\128\152\226\128\153]|\226\128\153(?=[^\\s.,;:!?\\)\\]\226\128\166\226\128\148\226\128\147]))+\226\128\153",
+    curly_single = "\226\128\152(?:[^\226\128\152\226\128\153]|\226\128\153(?=[^\\s.,;:!?\\)\\]}\"\194\187\226\128\157\226\128\166\226\128\148\226\128\147]))+\226\128\153",
     -- Paragraph-leading em-dash (U+2014 —) or horizontal bar (U+2015 ―) with text
     quotation_dash = "^[^\\S\\r\\n]*[\226\128\148\226\128\149][ \\t\194\160\226\128\137\226\128\175\226\128\148\226\128\149]*[^\\s\226\128\148\226\128\149][^\\r\\n]*$",
     -- Unclosed U+201C “ (paragraph-start or mid-paragraph, e.g. after a dialogue tag)
@@ -172,28 +172,41 @@ local function hasWindowStack()
         and #UIManager._window_stack > 0
 end
 
-local function isSelectionOrSearchActive(ui)
+local function isDragSelectionActive(ui)
     local hl = ui.highlight
-    if hl then
-        if hl.hold_pos or hl.select_mode then
-            return true
-        end
-        -- Tapping '...' on an existing highlight leaves hl.selected_text non-nil
-        -- even after dismissal; only treat it as active while its dialog is shown.
-        if hl.selected_text then
-            if hasWindowStack() then
-                if hl.highlight_dialog and UIManager:isWidgetShown(hl.highlight_dialog) then
-                    return true
-                end
-            else
-                return true
-            end
-        end
+    if hl and (hl.hold_pos or hl.select_mode) then
+        return true
     end
-
     -- D-pad / non-touch keyboard selection
     if ui.keyselection and ui.keyselection.isActive and ui.keyselection:isActive() then
         return true
+    end
+    return false
+end
+
+local function isSelectionOrSearchActive(ui)
+    if isDragSelectionActive(ui) then
+        return true
+    end
+
+    local hl = ui.highlight
+    if hl and hl.selected_text then
+        if hasWindowStack() then
+            if hl.highlight_dialog and UIManager:isWidgetShown(hl.highlight_dialog) then
+                return true
+            end
+            -- Dictionary lookup closes highlight_dialog with keep_highlight=true while
+            -- leaving CREngine's selection alive behind the dictionary popup.
+            if UIManager.getTopmostVisibleWidget
+                and ui.view
+                and ui.view.dialog
+                and UIManager:getTopmostVisibleWidget() ~= ui.view.dialog
+            then
+                return true
+            end
+        else
+            return true
+        end
     end
 
     local search = ui.search
@@ -922,7 +935,7 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
         return {}
     end
 
-    if isSelectionOrSearchActive(ui) then
+    if isDragSelectionActive(ui) then
         return {}
     end
 
@@ -982,11 +995,14 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
             or view_bottom > self._scroll_win_bottom
 
         if need_rescan then
+            if isSelectionOrSearchActive(ui) then
+                return self._scroll_boxes or {}
+            end
             local page_text, page_pos0 = getVisiblePageText(raw_doc, ui, view)
             local info = analyzeVisibleText(page_text, quote_cfg)
             local mid_para = (page_text ~= nil and page_text ~= "" and isMidParagraphStart(page_pos0))
             local run_inline_fwd = inline_pattern ~= nil and (info.inline_open or info.inline_close)
-            local run_inline_back = run_inline_fwd or (inline_pattern ~= nil and mid_para and quote_cfg.multiparagraph_english)
+            local run_inline_back = run_inline_fwd or (inline_pattern ~= nil and mid_para)
             local run_dash_fwd = dash_pattern ~= nil and info.dash_line
             local run_dash_back = run_dash_fwd or (dash_pattern ~= nil and mid_para)
             local run_mp_straight_fwd = mp_straight_pattern ~= nil and info.mp_straight_line
@@ -1003,7 +1019,12 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
 
             local seen = {}
             local all_spans = {}
-            local function collectRaw(results)
+            local all_passes_clean = true
+            local function runScrollPass(pattern, origin, reverse)
+                local results, ok = safeFindText(raw_doc, pattern, origin, reverse)
+                if not ok or (results and #results >= MAX_HITS) then
+                    all_passes_clean = false
+                end
                 if not results then return end
                 for i = 1, #results do
                     local r = results[i]
@@ -1021,28 +1042,51 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                 end
             end
 
-            if run_inline_fwd then
-                collectRaw(safeFindText(raw_doc, inline_pattern, 0, false))
+            if inline_pattern ~= nil then
+                if run_inline_fwd then
+                    runScrollPass(inline_pattern, 0, false)
+                else
+                    all_passes_clean = false
+                end
+                if run_inline_back then
+                    runScrollPass(inline_pattern, 1, true)
+                else
+                    all_passes_clean = false
+                end
             end
-            if run_inline_back then
-                collectRaw(safeFindText(raw_doc, inline_pattern, 1, true))
+            if dash_pattern ~= nil then
+                if run_dash_fwd then
+                    runScrollPass(dash_pattern, 0, false)
+                else
+                    all_passes_clean = false
+                end
+                if run_dash_back then
+                    runScrollPass(dash_pattern, 1, true)
+                else
+                    all_passes_clean = false
+                end
             end
-            if run_dash_fwd then
-                collectRaw(safeFindText(raw_doc, dash_pattern, 0, false))
-            end
-            if run_dash_back then
-                collectRaw(safeFindText(raw_doc, dash_pattern, 1, true))
-            end
-            if run_mp_straight_fwd then
-                collectRaw(safeFindText(raw_doc, mp_straight_pattern, 0, false))
-            end
-            if run_mp_straight_back then
-                collectRaw(safeFindText(raw_doc, mp_straight_pattern, 1, true))
+            if mp_straight_pattern ~= nil then
+                if run_mp_straight_fwd then
+                    runScrollPass(mp_straight_pattern, 0, false)
+                else
+                    all_passes_clean = false
+                end
+                if run_mp_straight_back then
+                    runScrollPass(mp_straight_pattern, 1, true)
+                else
+                    all_passes_clean = false
+                end
             end
 
             self._scroll_spans = filterOverlappingRanges(raw_doc, all_spans)
-            self._scroll_win_top = math.max(0, view_top - view_h)
-            self._scroll_win_bottom = view_bottom + view_h
+            if all_passes_clean then
+                self._scroll_win_top = math.max(0, view_top - view_h)
+                self._scroll_win_bottom = view_bottom + view_h
+            else
+                self._scroll_win_top = view_top
+                self._scroll_win_bottom = view_bottom
+            end
         end
 
         local visible_ranges = {}
@@ -1070,6 +1114,10 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
     -- Page view mode (1-page or 2-page).
     if self._page_boxes[cur_page] ~= nil then
         return self._page_boxes[cur_page]
+    end
+
+    if isSelectionOrSearchActive(ui) then
+        return {}
     end
 
     -- In 2-page mode with two.visible.as.one.page.number = 1, both halves share
@@ -1108,6 +1156,42 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
     local single_pass_id = nil
     local used_carryover = false
     local ran_backward = false
+    local ran_backward_inline = false
+    local mid_para = (page_text ~= nil and page_text ~= "" and isMidParagraphStart(page_pos0))
+
+    -- Prepare prefix spans entering cur_page from cur_page - 1 so overlapping
+    -- symmetric quotes (e.g. straight "...") are filtered with the true opening
+    -- span present before bucketing lookahead pages.
+    local inline_prefix_spans = nil
+    if cur_page > 1 and inline_pattern and not inline_prefetched then
+        if self._scanned_pages[cur_page - 1] then
+            if has_carryover then
+                inline_prefix_spans = carried
+            end
+        elseif info and (info.inline_open or info.inline_close or mid_para) then
+            local bwd_res = safeFindText(raw_doc, inline_pattern, 1, true)
+            ran_backward_inline = true
+            if bwd_res and #bwd_res > 0 then
+                inline_prefix_spans = {}
+                for i = 1, #bwd_res do
+                    local r = bwd_res[i]
+                    local r_start, r_end = r["start"], r["end"]
+                    if r_start and r_end then
+                        local p0, p1 = getRangePages(raw_doc, r_start, r_end)
+                        if p0 and p1 and p0 <= max_visible_page and p1 >= cur_page then
+                            inline_prefix_spans[#inline_prefix_spans + 1] = {
+                                start = r_start,
+                                ["end"] = r_end,
+                                start_page = p0,
+                                end_page = p1,
+                            }
+                            ran_backward = true
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     local function collectRange(r_start, r_end, p0, p1)
         if not r_start or not r_end then
@@ -1185,11 +1269,27 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                 end
             end
             -- Filter overlapping offs++ / multi-style spans across the full lookahead
-            -- window BEFORE bucketing into _page_spans, so spurious cross-page overlaps
-            -- (e.g. straight-quote inter-dialogue text) can never leak onto prefetched pages.
+            -- window BEFORE bucketing into _page_spans, merging any carryover/backward
+            -- spans entering cur_page first so mid-block straight-quote parity is preserved.
             local spans_to_cache = parsed_spans
-            if pass_id == "inline" and #parsed_spans > 1 and not isInlineOverlapFree(quote_cfg, nil) then
-                spans_to_cache = filterOverlappingRanges(raw_doc, parsed_spans)
+            if pass_id == "inline" and #parsed_spans > 0 and not isInlineOverlapFree(quote_cfg, nil) then
+                if inline_prefix_spans and #inline_prefix_spans > 0 then
+                    local to_filter = {}
+                    for i = 1, #inline_prefix_spans do
+                        local sp = inline_prefix_spans[i]
+                        local key = sp.start .. "\0" .. sp["end"]
+                        if not parsed_seen[key] then
+                            parsed_seen[key] = true
+                            to_filter[#to_filter + 1] = sp
+                        end
+                    end
+                    for i = 1, #parsed_spans do
+                        to_filter[#to_filter + 1] = parsed_spans[i]
+                    end
+                    spans_to_cache = filterOverlappingRanges(raw_doc, to_filter)
+                elseif #parsed_spans > 1 then
+                    spans_to_cache = filterOverlappingRanges(raw_doc, parsed_spans)
+                end
             end
             for i = 1, #spans_to_cache do
                 local span = spans_to_cache[i]
@@ -1231,8 +1331,14 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                     end
                 end
             end
-            local mid_para = (page_text ~= nil and page_text ~= "" and isMidParagraphStart(page_pos0))
-            if inline_pattern and (info.inline_open or info.inline_close or (mid_para and quote_cfg.multiparagraph_english)) then
+            if ran_backward_inline then
+                if inline_prefix_spans then
+                    for i = 1, #inline_prefix_spans do
+                        local span = inline_prefix_spans[i]
+                        collectRange(span.start, span["end"], span.start_page, span.end_page)
+                    end
+                end
+            elseif inline_pattern and (info.inline_open or info.inline_close or mid_para) then
                 collectBackward(safeFindText(raw_doc, inline_pattern, 1, true))
             end
             if dash_pattern and (info.dash_line or mid_para) then

@@ -61,6 +61,29 @@ local VALID_COLOR_PRESETS = {
     amber = true,
 }
 
+local COLOR_PRESET_LABELS = {
+    navy = _("Navy"),
+    warm_brown = _("Warm brown"),
+    forest_green = _("Forest green"),
+    burgundy = _("Burgundy"),
+    slate = _("Slate"),
+    amber = _("Amber"),
+}
+
+local STRENGTH_LABELS = {
+    subtle = _("Subtle"),
+    medium = _("Medium"),
+    strong = _("Strong"),
+    custom = _("Custom"),
+}
+
+local COLOR_STYLES = {
+    tint = true,
+    tint_embolden = true,
+    shade = true,
+    underline = true,
+}
+
 local DEFAULT_CUSTOM_GAIN = 1.30
 local MIN_CUSTOM_GAIN = 1.00
 local MAX_CUSTOM_GAIN = 2.00
@@ -150,6 +173,35 @@ function DialogueHighlight:init()
     if self:isCreDocument() and self.view then
         self.finder = DialogueFinder:new()
         self.view:registerViewModule("dialogue_highlight", self)
+        self:_installKaleidoDitherHook()
+    end
+end
+
+function DialogueHighlight:_installKaleidoDitherHook()
+    if not self.view or not Device or not Device.hasKaleidoWfm or not Device:hasKaleidoWfm() then
+        return
+    end
+    if self.view._dialogue_highlight_kaleido_hooked then
+        return
+    end
+    local orig_paintTo = self.view.paintTo
+    if type(orig_paintTo) ~= "function" then
+        return
+    end
+    local plugin = self
+    self.view._dialogue_highlight_kaleido_hooked = true
+    self.view.paintTo = function(view_self, bb, x, y)
+        plugin._painted_color_this_frame = false
+        orig_paintTo(view_self, bb, x, y)
+        if plugin._painted_color_this_frame
+            and view_self.dialog
+            and Screen
+            and Screen.isColorEnabled
+            and Screen:isColorEnabled()
+        then
+            view_self.dialog.dithered = true
+        end
+        plugin._painted_color_this_frame = false
     end
 end
 
@@ -712,24 +764,45 @@ function DialogueHighlight:addToMainMenu(menu_items)
                     end
                     return _("Enable")
                 end,
-                checked_func = function() return self.enabled end,
-                callback = function()
-                    self.enabled = not self.enabled
-                    self:saveSettings()
+                checked_func = function() return self:isEnabled() end,
+                check_callback_updates_menu = true,
+                callback = function(touchmenu_instance)
+                    if self.book_enabled_override ~= nil then
+                        self.book_enabled_override = not self.book_enabled_override
+                        self:syncBookSettings()
+                    else
+                        self.enabled = not self.enabled
+                        self:saveSettings()
+                    end
                     self:invalidateCache()
                     self:refreshPage()
+                    if touchmenu_instance then
+                        touchmenu_instance:updateItems()
+                    end
                 end,
             },
             {
-                text = _("Style"),
+                text_func = function()
+                    return T(_("Style: %1"), STYLE_LABELS[self.style] or self.style)
+                end,
                 sub_item_table = style_items,
             },
             {
-                text = _("Color preset"),
+                text_func = function()
+                    return T(_("Color preset: %1"), COLOR_PRESET_LABELS[self.color_preset] or self.color_preset)
+                end,
+                enabled_func = function()
+                    return Screen ~= nil
+                        and Screen.isColorEnabled ~= nil
+                        and Screen:isColorEnabled()
+                        and COLOR_STYLES[self.style] == true
+                end,
                 sub_item_table = color_preset_items,
             },
             {
-                text = _("Strength"),
+                text_func = function()
+                    return T(_("Strength: %1"), STRENGTH_LABELS[self.strength] or self.strength)
+                end,
                 sub_item_table = strength_items,
             },
             {
@@ -969,11 +1042,14 @@ function DialogueHighlight:paintTo(bb, x, y)
         custom_shift = self.custom_shift,
         content_rect = content_rect,
         protect_boxes = protect_boxes,
+        hw_night_mode = (Screen ~= nil and Screen.night_mode == true and bb:getInverse() == 0),
     }
 
     local ok_render, err = pcall(DialogueRenderer.renderBoxes, bb, boxes, self.style, self.strength, opts)
     if not ok_render then
         logger.err("DialogueHighlight: renderer failed:", err)
+    elseif COLOR_STYLES[self.style] and bb:isRGB() then
+        self._painted_color_this_frame = true
     end
 end
 

@@ -419,6 +419,25 @@ class TestDialogueQuotes(unittest.TestCase):
         spans_p2 = find_cross_page_spans(page1, page2, self.default_cfg)
         self.assertEqual(spans_p2, [page2])
 
+    def test_curly_single_closes_before_closing_double_quote_and_guillemet(self) -> None:
+        cfg = {k: False for k in self.default_cfg}
+        cfg["curly_single"] = True
+        text = (
+            f"{LDQUO}He said {LSQUO}wait{RSQUO}{RDQUO} and then "
+            f'"{LSQUO}stop{RSQUO}" before {LAQUO}{LSQUO}go{RSQUO}{RAQUO} '
+            f"and {{{LSQUO}done{RSQUO}}}."
+        )
+        spans = crengine_find_text_and_filter(text, cfg)
+        self.assertEqual(
+            spans,
+            [
+                f"{LSQUO}wait{RSQUO}",
+                f"{LSQUO}stop{RSQUO}",
+                f"{LSQUO}go{RSQUO}",
+                f"{LSQUO}done{RSQUO}",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

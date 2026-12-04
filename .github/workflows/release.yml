@@ -15,10 +15,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Lua and quote tests
+      - name: Install LuaJIT for bytecode and runtime checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit
+
+      - name: Run Lua, quote, and performance tests
         run: |
           python3 tests/check_lua.py --strict
           python3 tests/test_quotes.py
+          python3 tests/test_perf.py
 
       - name: Package dialoguehighlight.koplugin.zip
         run: |

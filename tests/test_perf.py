@@ -950,9 +950,9 @@ def render_rgb_ffi_fast(
 class TestStaticContractsV023(unittest.TestCase):
     """Static source & contract verification for v0.2.3 optimizations."""
 
-    def test_meta_version_023(self) -> None:
+    def test_meta_version_024(self) -> None:
         meta = META_PATH.read_text(encoding="utf-8")
-        self.assertRegex(meta, r'version\s*=\s*"0\.2\.3"')
+        self.assertRegex(meta, r'version\s*=\s*"0\.2\.4"')
 
     def test_main_gates_dim_narration_helpers(self) -> None:
         src = MAIN_PATH.read_text(encoding="utf-8")
@@ -1039,6 +1039,23 @@ class TestStaticContractsV023(unittest.TestCase):
             src,
             "dialogue_renderer.lua: expected canUseCbb night-mode check",
         )
+        # 3. Direct RGB embolden fast path, HW-invert night mode, and int32_t* BB8 skip
+        self.assertIn("emboldenRGBFast", src)
+        self.assertIn("isHWInverted", src)
+        self.assertIn("int32pt", src)
+        self.assertIn("tobit(bg * 0x01010101)", src)
+
+    def test_v024_review_fix_contracts(self) -> None:
+        finder_src = FINDER_PATH.read_text(encoding="utf-8")
+        self.assertIn("isDragSelectionActive", finder_src)
+        self.assertIn("inline_prefix_spans", finder_src)
+        self.assertIn("all_passes_clean", finder_src)
+        self.assertNotIn("mid_para and quote_cfg.multiparagraph_english", finder_src)
+
+        main_src = MAIN_PATH.read_text(encoding="utf-8")
+        self.assertIn("hw_night_mode", main_src)
+        self.assertIn("_installKaleidoDitherHook", main_src)
+        self.assertIn("isColorEnabled", main_src)
 
 
 class TestFinderPrefilterAndLookahead(unittest.TestCase):
@@ -1276,6 +1293,47 @@ class TestFinderPrefilterAndLookahead(unittest.TestCase):
         texts = [h.text for h in p2_opt]
         self.assertIn('"Don\'t go."', texts)
         self.assertNotIn('" she said. "', texts)
+
+    def test_mid_block_straight_quote_carryover_preserves_parity(self) -> None:
+        """Regression test: merging carryover before overlap filtering preserves straight-quote parity."""
+        pat = re.compile(r'"[^"]+"')
+        block = '"I told you before," she said. "Leave now." He did not move. "Please," she added.'
+
+        def scan(substr: str, base_off: int) -> List[Tuple[int, int]]:
+            out: List[Tuple[int, int]] = []
+            offs = 0
+            while offs < len(substr):
+                m = pat.search(substr, offs)
+                if not m:
+                    break
+                out.append((base_off + m.start(), base_off + m.end()))
+                offs = m.start() + 1
+            return out
+
+        def filt(spans: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+            ordered = sorted(set(spans), key=lambda s: (s[0], -(s[1] - s[0])))
+            accepted: List[Tuple[int, int]] = []
+            for s, e in ordered:
+                if not accepted or s >= accepted[-1][1]:
+                    accepted.append((s, e))
+            return accepted
+
+        # Page break lands inside the first quote before "before,"
+        page2_top = block.index("before")
+        carried = (0, block.index(" she"))
+        raw_fwd = scan(block[page2_top:], page2_top)
+
+        # Merging carryover BEFORE filtering preserves all 3 spoken quotes
+        merged_before = filt([carried] + raw_fwd)
+        reference = filt(scan(block, 0))
+        self.assertEqual(
+            [block[s:e] for s, e in merged_before],
+            [block[s:e] for s, e in reference],
+        )
+        self.assertEqual(
+            [block[s:e] for s, e in merged_before],
+            ['"I told you before,"', '"Leave now."', '"Please,"'],
+        )
 
     def test_prefetched_page_still_detects_quotation_dash_and_straight_mp(self) -> None:
         blocks = [
