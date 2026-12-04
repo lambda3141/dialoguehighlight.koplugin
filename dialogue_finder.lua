@@ -26,7 +26,7 @@ DialogueFinder.__index = DialogueFinder
 -- CREngine enhanced search flag: allow regex matches across inline HTML nodes
 -- (e.g. <em>, <i>, <span> inside dialogue). Matches ReaderSearch's regex mode.
 local SEARCH_FLAGS = 0x0001 -- MATCH_ACROSS_TEXT_NODES
-local MAX_HITS = 2048
+local MAX_HITS = 256
 local MAX_CACHED_PAGES = 64
 local MAX_CARRYOVER_PAGES = 10
 local SCROLL_TOP_MARGIN = 100
@@ -64,16 +64,27 @@ local QUOTE_PATTERNS = {
 local MULTIPARAGRAPH_CURLY_PATTERN = "\226\128\156[^\226\128\156\226\128\157\\r\\n]+$"
 local MULTIPARAGRAPH_STRAIGHT_PATTERN = '^[^\\S\\r\\n]*"[^"\\r\\n]+$'
 
--- Literal quote characters per style used for fast visible-text pre-filtering
--- before invoking CREngine's full-document regex search.
-local QUOTE_CHARS = {
-    curly_double = { "\226\128\156", "\226\128\157" },
+-- Opening/closing literal quote characters per inline style used for fast
+-- visible-text pre-filtering before invoking CREngine's regex search.
+-- Anchored styles (quotation_dash, straight multiparagraph_english) are gated
+-- separately by line-start checks so inline em-dashes and closed straight quotes
+-- never trigger full-document EOF scans.
+local INLINE_OPEN_CHARS = {
+    curly_double = { "\226\128\156" },
     straight_double = { '"' },
-    guillemets = { "\194\171", "\194\187" },
-    cjk_brackets = { "\227\128\140", "\227\128\141", "\227\128\142", "\227\128\143" },
-    curly_single = { "\226\128\152", "\226\128\153" },
-    quotation_dash = { "\226\128\148", "\226\128\149" },
-    multiparagraph_english = { "\226\128\156", '"' },
+    guillemets = { "\194\171" },
+    cjk_brackets = { "\227\128\140", "\227\128\142" },
+    curly_single = { "\226\128\152" },
+    multiparagraph_english = { "\226\128\156" },
+}
+
+local INLINE_CLOSE_CHARS = {
+    curly_double = { "\226\128\157" },
+    straight_double = { '"' },
+    guillemets = { "\194\187" },
+    cjk_brackets = { "\227\128\141", "\227\128\143" },
+    -- curly_single closing U+2019 is checked via hasClosingCurlySingleQuote()
+    -- so contractions like don’t / it’s never trigger wasted scans.
 }
 
 local QUOTE_KEYS = {
@@ -86,9 +97,13 @@ local QUOTE_KEYS = {
     "multiparagraph_english",
 }
 
-local ANCHORED_QUOTE_KEYS = {
-    quotation_dash = true,
-    multiparagraph_english = true,
+local INLINE_QUOTE_KEYS = {
+    "curly_double",
+    "straight_double",
+    "guillemets",
+    "cjk_brackets",
+    "curly_single",
+    "multiparagraph_english",
 }
 
 DialogueFinder.QUOTE_KEYS = QUOTE_KEYS
@@ -108,6 +123,10 @@ function DialogueFinder:invalidate()
     self._page_order = {}
     self._scanned_pages = {}
     self._carryover = {}
+    self._page_spans = {}
+    self._prefetched = {}
+    self._eof_from = {}
+    self._prefetch_order = {}
     self._scroll_pos = nil
     self._scroll_boxes = nil
     self._scroll_spans = nil
@@ -117,19 +136,20 @@ end
 
 local function buildPatternsAndKey(quote_cfg)
     if type(quote_cfg) ~= "table" then
-        return nil, nil, nil
+        return nil, nil, nil, nil
     end
     local inline_parts = {}
-    local anchored_parts = {}
+    local dash_pattern = nil
+    local mp_straight_pattern = nil
     local key_parts = {}
     for i = 1, #QUOTE_KEYS do
         local k = QUOTE_KEYS[i]
         if quote_cfg[k] then
             if k == "multiparagraph_english" then
                 inline_parts[#inline_parts + 1] = MULTIPARAGRAPH_CURLY_PATTERN
-                anchored_parts[#anchored_parts + 1] = MULTIPARAGRAPH_STRAIGHT_PATTERN
-            elseif ANCHORED_QUOTE_KEYS[k] then
-                anchored_parts[#anchored_parts + 1] = QUOTE_PATTERNS[k]
+                mp_straight_pattern = MULTIPARAGRAPH_STRAIGHT_PATTERN
+            elseif k == "quotation_dash" then
+                dash_pattern = QUOTE_PATTERNS[k]
             else
                 inline_parts[#inline_parts + 1] = QUOTE_PATTERNS[k]
             end
@@ -138,23 +158,11 @@ local function buildPatternsAndKey(quote_cfg)
             key_parts[i] = "0"
         end
     end
-    if #inline_parts == 0 and #anchored_parts == 0 then
-        return nil, nil, nil
+    if #inline_parts == 0 and not dash_pattern and not mp_straight_pattern then
+        return nil, nil, nil, nil
     end
     local inline_pattern = #inline_parts > 0 and table.concat(inline_parts, "|") or nil
-    local anchored_pattern = nil
-    if #anchored_parts == 1 then
-        anchored_pattern = anchored_parts[1]
-    elseif #anchored_parts > 1 then
-        -- Hoist `^` to index 0 so CREngine's `searchPattern[0] == '^'` guard
-        -- in lvtinydom.cpp (findRegex / findRegexRev) stays active.
-        local bodies = {}
-        for i = 1, #anchored_parts do
-            bodies[i] = anchored_parts[i]:gsub("^%^", "")
-        end
-        anchored_pattern = "^(?:" .. table.concat(bodies, "|") .. ")"
-    end
-    return inline_pattern, anchored_pattern, table.concat(key_parts)
+    return inline_pattern, dash_pattern, mp_straight_pattern, table.concat(key_parts)
 end
 
 local function hasWindowStack()
@@ -216,36 +224,269 @@ local function isSelectionOrSearchActive(ui)
     return false
 end
 
-local function visibleScreenHasQuoteChar(raw_doc, ui, view, quote_cfg)
+local function getVisiblePageText(raw_doc, ui, view)
     if not raw_doc.getTextFromPositions then
-        return true -- cannot pre-filter; fall back to scanning
+        return nil -- cannot pre-filter; caller falls back conservatively
     end
     local w = (view and view.dimen and view.dimen.w) or (ui.dimen and ui.dimen.w) or 0
     local h = (view and view.dimen and view.dimen.h) or (ui.dimen and ui.dimen.h) or 0
     if w <= 0 or h <= 0 then
-        return true
+        return nil
     end
     -- drawSelection=false, drawSegmentedSelection=false leaves CREngine selection untouched
     local ok, text_range = pcall(raw_doc.getTextFromPositions, raw_doc, 0, 0, w, h, false, false)
     if not ok or type(text_range) ~= "table" or type(text_range.text) ~= "string" then
-        return true
+        return nil
     end
-    local text = text_range.text
-    if text == "" then
+    return text_range.text
+end
+
+local function skipLeadingHorizontalSpace(s, pos, limit)
+    while pos <= limit do
+        local b1 = s:byte(pos)
+        if b1 == 32 or b1 == 9 then -- ' ', '\t'
+            pos = pos + 1
+        elseif b1 == 194 and pos + 1 <= limit and s:byte(pos + 1) == 160 then
+            -- U+00A0 NBSP
+            pos = pos + 2
+        elseif b1 == 226 and pos + 2 <= limit and s:byte(pos + 1) == 128 then
+            local b3 = s:byte(pos + 2)
+            if (b3 >= 128 and b3 <= 138) or b3 == 175 then
+                -- U+2000..U+200A, U+202F narrow NBSP
+                pos = pos + 3
+            else
+                break
+            end
+        elseif b1 == 227 and pos + 2 <= limit
+            and s:byte(pos + 1) == 128 and s:byte(pos + 2) == 128
+        then
+            -- U+3000 ideographic space
+            pos = pos + 3
+        elseif b1 == 239 and pos + 2 <= limit
+            and s:byte(pos + 1) == 187 and s:byte(pos + 2) == 191
+        then
+            -- U+FEFF BOM
+            pos = pos + 3
+        else
+            break
+        end
+    end
+    return pos
+end
+
+local function hasQuotationDashLine(text)
+    if not text:find("\226\128\148", 1, true) and not text:find("\226\128\149", 1, true) then
         return false
     end
-    for i = 1, #QUOTE_KEYS do
-        local k = QUOTE_KEYS[i]
-        if quote_cfg[k] then
-            local chars = QUOTE_CHARS[k]
-            for j = 1, #chars do
-                if text:find(chars[j], 1, true) then
+    local len = #text
+    local pos = 1
+    while pos <= len do
+        local nl = text:find("[\r\n]", pos)
+        local line_end = nl and (nl - 1) or len
+        local i = skipLeadingHorizontalSpace(text, pos, line_end)
+        if i + 2 <= line_end then
+            local b1, b2, b3 = text:byte(i, i + 2)
+            if b1 == 226 and b2 == 128 and (b3 == 148 or b3 == 149) then
+                -- Advance past any consecutive quotation dashes and horizontal spaces;
+                -- reject bare dashes / scene breaks with no non-dash text after them.
+                i = i + 3
+                while i <= line_end do
+                    i = skipLeadingHorizontalSpace(text, i, line_end)
+                    if i + 2 <= line_end then
+                        local d1, d2, d3 = text:byte(i, i + 2)
+                        if d1 == 226 and d2 == 128 and (d3 == 148 or d3 == 149) then
+                            i = i + 3
+                        else
+                            break
+                        end
+                    else
+                        break
+                    end
+                end
+                if i <= line_end then
                     return true
                 end
             end
         end
+        if not nl then
+            break
+        end
+        pos = nl + 1
     end
     return false
+end
+
+local function hasUnclosedStraightQuoteLine(text)
+    if not text:find('"', 1, true) then
+        return false
+    end
+    local len = #text
+    local pos = 1
+    while pos <= len do
+        local nl = text:find("[\r\n]", pos)
+        local line_end = nl and (nl - 1) or len
+        local i = skipLeadingHorizontalSpace(text, pos, line_end)
+        if i < line_end and text:byte(i) == 34 then -- leading '"' with at least 1 char after
+            local next_q = text:find('"', i + 1, true)
+            if not next_q or next_q > line_end then
+                return true
+            end
+        end
+        if not nl then
+            break
+        end
+        pos = nl + 1
+    end
+    return false
+end
+
+-- Check whether U+2019 (’) appears in a closing-quote position (followed by
+-- end-of-string, whitespace, or closing punctuation) rather than inside a
+-- contraction/apostrophe like don’t, it’s, O’Connor, or ’twas.
+local function hasClosingCurlySingleQuote(text)
+    local len = #text
+    local search_from = 1
+    while search_from <= len do
+        local s, e = text:find("\226\128\153", search_from, true)
+        if not s then
+            return false
+        end
+        local nxt = e + 1
+        if nxt > len then
+            return true
+        end
+        local b1 = text:byte(nxt)
+        -- Whitespace or ASCII closing punctuation: . , ; : ! ? ) ] "
+        if b1 == 32 or b1 == 9 or b1 == 10 or b1 == 13
+            or b1 == 46 or b1 == 44 or b1 == 59 or b1 == 58
+            or b1 == 33 or b1 == 63 or b1 == 41 or b1 == 93 or b1 == 34
+        then
+            return true
+        end
+        -- UTF-8 ellipsis (…), em-dash (—), en-dash (–), or NBSP
+        if b1 == 194 and nxt + 1 <= len and text:byte(nxt + 1) == 160 then
+            return true
+        elseif b1 == 226 and nxt + 2 <= len and text:byte(nxt + 1) == 128 then
+            local b3 = text:byte(nxt + 2)
+            if b3 == 166 or b3 == 148 or b3 == 147 then
+                return true
+            end
+        end
+        search_from = e + 1
+    end
+    return false
+end
+
+local function isInlineOverlapFree(quote_cfg, text)
+    if type(text) == "string" then
+        if quote_cfg.straight_double and text:find('"', 1, true) then
+            return false
+        end
+        if quote_cfg.curly_single and text:find("\226\128\152", 1, true) then
+            return false
+        end
+        local groups = 0
+        if (quote_cfg.curly_double or quote_cfg.multiparagraph_english)
+            and text:find("\226\128\156", 1, true)
+        then
+            groups = groups + 1
+        end
+        if quote_cfg.guillemets and text:find("\194\171", 1, true) then
+            groups = groups + 1
+        end
+        if quote_cfg.cjk_brackets then
+            if text:find("\227\128\140", 1, true) then
+                groups = groups + 1
+            end
+            if text:find("\227\128\142", 1, true) then
+                groups = groups + 1
+            end
+        end
+        return groups <= 1
+    end
+    -- No visible text available: check conservatively from quote_cfg alone.
+    if quote_cfg.straight_double or quote_cfg.curly_single then
+        return false
+    end
+    local groups = 0
+    if quote_cfg.curly_double or quote_cfg.multiparagraph_english then
+        groups = groups + 1
+    end
+    if quote_cfg.guillemets then
+        groups = groups + 1
+    end
+    if quote_cfg.cjk_brackets then
+        -- 「...」 and 『...』 can nest inside one another
+        groups = groups + 2
+    end
+    return groups <= 1
+end
+
+local function analyzeVisibleText(text, quote_cfg)
+    if text == nil then
+        return {
+            inline_open = true,
+            inline_close = true,
+            dash_line = quote_cfg.quotation_dash and true or false,
+            mp_straight_line = quote_cfg.multiparagraph_english and true or false,
+            inline_overlap_free = isInlineOverlapFree(quote_cfg, nil),
+        }
+    end
+    if text == "" then
+        return {
+            inline_open = false,
+            inline_close = false,
+            dash_line = false,
+            mp_straight_line = false,
+            inline_overlap_free = true,
+        }
+    end
+
+    local inline_open = false
+    local inline_close = false
+    for i = 1, #INLINE_QUOTE_KEYS do
+        local k = INLINE_QUOTE_KEYS[i]
+        if quote_cfg[k] then
+            if not inline_open then
+                local opens = INLINE_OPEN_CHARS[k]
+                if opens then
+                    for j = 1, #opens do
+                        if text:find(opens[j], 1, true) then
+                            inline_open = true
+                            break
+                        end
+                    end
+                end
+            end
+            if not inline_close then
+                local closes = INLINE_CLOSE_CHARS[k]
+                if closes then
+                    for j = 1, #closes do
+                        if text:find(closes[j], 1, true) then
+                            inline_close = true
+                            break
+                        end
+                    end
+                elseif k == "curly_single" and hasClosingCurlySingleQuote(text) then
+                    inline_close = true
+                end
+            end
+            if inline_open and inline_close then
+                break
+            end
+        end
+    end
+
+    local dash_line = quote_cfg.quotation_dash and hasQuotationDashLine(text) or false
+    local mp_straight_line = quote_cfg.multiparagraph_english and hasUnclosedStraightQuoteLine(text) or false
+
+    return {
+        inline_open = inline_open,
+        inline_close = inline_close,
+        dash_line = dash_line,
+        mp_straight_line = mp_straight_line,
+        inline_overlap_free = isInlineOverlapFree(quote_cfg, text),
+    }
 end
 
 local function safeFindText(raw_doc, pattern, origin, reverse)
@@ -268,18 +509,9 @@ local function safeFindText(raw_doc, pattern, origin, reverse)
     end
     if not ok then
         logger.warn("DialogueFinder: raw findText failed:", res)
-        return nil
+        return nil, false
     end
-    return res
-end
-
-local function findPatterns(raw_doc, inline_pattern, anchored_pattern, origin, reverse, on_results)
-    if inline_pattern then
-        on_results(safeFindText(raw_doc, inline_pattern, origin, reverse))
-    end
-    if anchored_pattern then
-        on_results(safeFindText(raw_doc, anchored_pattern, origin, reverse))
-    end
+    return res, true
 end
 
 --- Filter overlapping matches produced by CREngine's `offs++` regex loop.
@@ -510,6 +742,101 @@ function DialogueFinder:_recordCarryover(span, from_page)
     end
 end
 
+function DialogueFinder:_trackPrefetchPage(pass_id, page)
+    local prefetched = self._prefetched[pass_id]
+    if not prefetched then
+        prefetched = {}
+        self._prefetched[pass_id] = prefetched
+    end
+    if prefetched[page] then
+        return
+    end
+    prefetched[page] = true
+    local order = self._prefetch_order[pass_id]
+    if not order then
+        order = {}
+        self._prefetch_order[pass_id] = order
+    end
+    order[#order + 1] = page
+    if #order > MAX_CACHED_PAGES then
+        local evict = table.remove(order, 1)
+        prefetched[evict] = nil
+        local spans_by_page = self._page_spans[pass_id]
+        if spans_by_page then
+            spans_by_page[evict] = nil
+        end
+    end
+end
+
+function DialogueFinder:_isPassPrefetched(pass_id, cur_page, max_visible_page)
+    local eof_from = self._eof_from[pass_id]
+    local prefetched = self._prefetched[pass_id]
+    for p = cur_page, max_visible_page do
+        if not (prefetched and prefetched[p]) and not (eof_from and p >= eof_from) then
+            return false
+        end
+    end
+    return true
+end
+
+function DialogueFinder:_recordLookahead(pass_id, parsed_spans, raw_count, ok, cur_page, max_visible_page, max_start_page)
+    if not ok then
+        return
+    end
+    -- Zero matches returned cleanly means CREngine scanned all the way to EOF
+    -- with no hits from cur_page onward.
+    if raw_count == 0 then
+        local prev_eof = self._eof_from[pass_id]
+        if not prev_eof or cur_page < prev_eof then
+            self._eof_from[pass_id] = cur_page
+        end
+        return
+    end
+    -- If CREngine hit MAX_HITS, results may be truncated mid-page; never mark
+    -- subsequent pages as completely prefetched.
+    if raw_count >= MAX_HITS then
+        return
+    end
+    -- CREngine processes blocks in document order and only stops forward
+    -- findText after a match past searchHeightCheckStartY (rc.bottom + 1)
+    -- pushes currentTextY > firstFoundTextY + 2 * pageHeight. Therefore every
+    -- page strictly before max_start_page was completely scanned.
+    if not max_start_page or max_start_page <= max_visible_page then
+        return
+    end
+    local prefetch_end = math.min(max_start_page - 1, cur_page + MAX_CACHED_PAGES)
+    if prefetch_end < cur_page then
+        return
+    end
+
+    local spans_by_page = self._page_spans[pass_id]
+    if not spans_by_page then
+        spans_by_page = {}
+        self._page_spans[pass_id] = spans_by_page
+    end
+    for p = cur_page, prefetch_end do
+        spans_by_page[p] = nil
+    end
+
+    for i = 1, #parsed_spans do
+        local span = parsed_spans[i]
+        local p_from = math.max(cur_page, span.start_page)
+        local p_to = math.min(span.end_page, span.start_page + MAX_CARRYOVER_PAGES, prefetch_end)
+        for p = p_from, p_to do
+            local list = spans_by_page[p]
+            if not list then
+                list = {}
+                spans_by_page[p] = list
+            end
+            list[#list + 1] = span
+        end
+    end
+
+    for p = cur_page, prefetch_end do
+        self:_trackPrefetchPage(pass_id, p)
+    end
+end
+
 function DialogueFinder:_storePageCache(page, boxes)
     if self._page_boxes[page] == nil then
         self._page_order[#self._page_order + 1] = page
@@ -541,8 +868,8 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
         return {}
     end
 
-    local inline_pattern, anchored_pattern, cfg_key = buildPatternsAndKey(quote_cfg)
-    if not inline_pattern and not anchored_pattern then
+    local inline_pattern, dash_pattern, mp_straight_pattern, cfg_key = buildPatternsAndKey(quote_cfg)
+    if not inline_pattern and not dash_pattern and not mp_straight_pattern then
         return {}
     end
 
@@ -597,7 +924,13 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
             or view_bottom > self._scroll_win_bottom
 
         if need_rescan then
-            if not visibleScreenHasQuoteChar(raw_doc, ui, view, quote_cfg) then
+            local page_text = getVisiblePageText(raw_doc, ui, view)
+            local info = analyzeVisibleText(page_text, quote_cfg)
+            local run_inline = inline_pattern ~= nil and (info.inline_open or info.inline_close)
+            local run_dash = dash_pattern ~= nil and info.dash_line
+            local run_mp_straight = mp_straight_pattern ~= nil and info.mp_straight_line
+
+            if not run_inline and not run_dash and not run_mp_straight then
                 self._scroll_pos = cur_pos
                 self._scroll_boxes = {}
                 return {}
@@ -623,8 +956,18 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                 end
             end
 
-            findPatterns(raw_doc, inline_pattern, anchored_pattern, 0, false, collectRaw)
-            findPatterns(raw_doc, inline_pattern, anchored_pattern, 1, true, collectRaw)
+            if run_inline then
+                collectRaw(safeFindText(raw_doc, inline_pattern, 0, false))
+                collectRaw(safeFindText(raw_doc, inline_pattern, 1, true))
+            end
+            if run_dash then
+                collectRaw(safeFindText(raw_doc, dash_pattern, 0, false))
+                collectRaw(safeFindText(raw_doc, dash_pattern, 1, true))
+            end
+            if run_mp_straight then
+                collectRaw(safeFindText(raw_doc, mp_straight_pattern, 0, false))
+                collectRaw(safeFindText(raw_doc, mp_straight_pattern, 1, true))
+            end
 
             self._scroll_spans = filterOverlappingRanges(raw_doc, all_spans)
             self._scroll_win_top = math.max(0, view_top - view_h)
@@ -665,30 +1008,44 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
 
     local carried = self._carryover[cur_page]
     local has_carryover = carried and #carried > 0
-    local screen_has_quotes = visibleScreenHasQuoteChar(raw_doc, ui, view, quote_cfg)
 
-    -- Skip expensive whole-document regex search when the visible page has no
-    -- enabled quote characters and no active cross-page carryover.
-    if not screen_has_quotes and not has_carryover then
-        for p = cur_page, max_visible_page do
-            self._scanned_pages[p] = true
-        end
-        self:_storePageCache(cur_page, {})
-        return {}
+    local inline_prefetched = (inline_pattern == nil)
+        or self:_isPassPrefetched("inline", cur_page, max_visible_page)
+    local dash_prefetched = (dash_pattern == nil)
+        or self:_isPassPrefetched("dash", cur_page, max_visible_page)
+    local mp_straight_prefetched = (mp_straight_pattern == nil)
+        or self:_isPassPrefetched("mp_straight", cur_page, max_visible_page)
+    local need_backward_check = (cur_page > 1 and not self._scanned_pages[cur_page - 1])
+
+    -- Only query visible page text when at least one enabled pass is not already
+    -- prefetched or a backward scan may be needed (e.g. random page jump).
+    local page_text = nil
+    local info = nil
+    if (not inline_prefetched)
+        or (not dash_prefetched)
+        or (not mp_straight_prefetched)
+        or need_backward_check
+    then
+        page_text = getVisiblePageText(raw_doc, ui, view)
+        info = analyzeVisibleText(page_text, quote_cfg)
     end
 
     local seen = {}
     local candidate_ranges = {}
+    local passes_with_matches = 0
+    local single_pass_id = nil
+    local used_carryover = false
+    local ran_backward = false
 
     local function collectRange(r_start, r_end, p0, p1)
         if not r_start or not r_end then
-            return
+            return false
         end
         if not p0 or not p1 then
             p0, p1 = getRangePages(raw_doc, r_start, r_end)
         end
         if not p0 or not p1 then
-            return
+            return false
         end
         if p0 <= max_visible_page and p1 >= cur_page then
             local key = r_start .. "\0" .. r_end
@@ -700,39 +1057,140 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
                     start_page = p0,
                     end_page = p1,
                 }
+                return true
             end
         end
+        return false
     end
 
-    local function collectResults(res)
-        if not res then return end
-        for i = 1, #res do
-            local r = res[i]
-            collectRange(r["start"], r["end"])
+    local function runOrReuseForwardPass(pass_id, pattern, is_prefetched, should_scan)
+        if not pattern then
+            return
+        end
+        local before = #candidate_ranges
+        if is_prefetched then
+            local spans_by_page = self._page_spans[pass_id]
+            if spans_by_page then
+                for p = cur_page, max_visible_page do
+                    local list = spans_by_page[p]
+                    if list then
+                        for i = 1, #list do
+                            local span = list[i]
+                            collectRange(span.start, span["end"], span.start_page, span.end_page)
+                        end
+                    end
+                end
+            end
+        elseif should_scan then
+            local res, ok = safeFindText(raw_doc, pattern, 0, false)
+            local raw_count = res and #res or 0
+            local parsed_spans = {}
+            local parsed_seen = {}
+            local max_start_page = nil
+            if res then
+                for i = 1, raw_count do
+                    local r = res[i]
+                    local r_start, r_end = r["start"], r["end"]
+                    if r_start and r_end then
+                        local p0, p1 = getRangePages(raw_doc, r_start, r_end)
+                        if p0 and p1 then
+                            if not max_start_page or p0 > max_start_page then
+                                max_start_page = p0
+                            end
+                            local key = r_start .. "\0" .. r_end
+                            if not parsed_seen[key] then
+                                parsed_seen[key] = true
+                                local span = {
+                                    start = r_start,
+                                    ["end"] = r_end,
+                                    start_page = p0,
+                                    end_page = p1,
+                                }
+                                parsed_spans[#parsed_spans + 1] = span
+                                if p0 <= max_visible_page and p1 >= cur_page then
+                                    collectRange(r_start, r_end, p0, p1)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            self:_recordLookahead(pass_id, parsed_spans, raw_count, ok, cur_page, max_visible_page, max_start_page)
+        end
+        if #candidate_ranges > before then
+            passes_with_matches = passes_with_matches + 1
+            single_pass_id = pass_id
         end
     end
 
-    -- 1. Forward scan starting on the current page (only when quote chars exist on screen).
-    if screen_has_quotes then
-        findPatterns(raw_doc, inline_pattern, anchored_pattern, 0, false, collectResults)
-    end
+    -- 1. Forward scan (or prefetched lookahead reuse) per enabled pass.
+    runOrReuseForwardPass("inline", inline_pattern, inline_prefetched, info and info.inline_open)
+    runOrReuseForwardPass("dash", dash_pattern, dash_prefetched, info and info.dash_line)
+    runOrReuseForwardPass("mp_straight", mp_straight_pattern, mp_straight_prefetched, info and info.mp_straight_line)
 
     -- 2. Handle quotes that started on a previous page and continue onto cur_page.
     if cur_page > 1 then
         if self._scanned_pages[cur_page - 1] then
-            if carried then
+            if has_carryover then
                 for i = 1, #carried do
                     local span = carried[i]
-                    collectRange(span.start, span["end"], span.start_page, span.end_page)
+                    if collectRange(span.start, span["end"], span.start_page, span.end_page) then
+                        used_carryover = true
+                    end
                 end
             end
-        elseif screen_has_quotes then
-            findPatterns(raw_doc, inline_pattern, anchored_pattern, 1, true, collectResults)
+        elseif info then
+            local function collectBackward(res)
+                if not res then return end
+                for i = 1, #res do
+                    local r = res[i]
+                    if collectRange(r["start"], r["end"]) then
+                        ran_backward = true
+                    end
+                end
+            end
+            if inline_pattern and (info.inline_open or info.inline_close) then
+                collectBackward(safeFindText(raw_doc, inline_pattern, 1, true))
+            end
+            if dash_pattern and info.dash_line then
+                collectBackward(safeFindText(raw_doc, dash_pattern, 1, true))
+            end
+            if mp_straight_pattern and info.mp_straight_line then
+                collectBackward(safeFindText(raw_doc, mp_straight_pattern, 1, true))
+            end
         end
     end
 
-    -- Filter out overlapping inter-quote matches from CREngine's offs++ loop
-    local matched_ranges = filterOverlappingRanges(raw_doc, candidate_ranges)
+    if #candidate_ranges == 0 then
+        for p = cur_page, max_visible_page do
+            self._scanned_pages[p] = true
+        end
+        self:_storePageCache(cur_page, {})
+        return {}
+    end
+
+    -- Skip O(M log M) compareXPointers overlap filtering when provably impossible
+    -- for candidate_ranges to overlap (single non-overlapping pass, no carryover,
+    -- no backward scan, and no symmetric/multi-style nesting).
+    local skip_overlap = (#candidate_ranges <= 1)
+    if not skip_overlap and not used_carryover and not ran_backward and passes_with_matches <= 1 then
+        if single_pass_id == "dash" or single_pass_id == "mp_straight" then
+            skip_overlap = true
+        elseif single_pass_id == "inline" then
+            local overlap_free
+            if info ~= nil then
+                overlap_free = info.inline_overlap_free
+            else
+                overlap_free = isInlineOverlapFree(quote_cfg, nil)
+            end
+            if overlap_free then
+                skip_overlap = true
+            end
+        end
+    end
+
+    local matched_ranges = skip_overlap and candidate_ranges
+        or filterOverlappingRanges(raw_doc, candidate_ranges)
     for i = 1, #matched_ranges do
         local span = matched_ranges[i]
         if span.end_page and span.end_page > cur_page then
