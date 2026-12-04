@@ -946,8 +946,12 @@ function DialogueHighlight:paintTo(bb, x, y)
         and self.view.highlight_visible ~= false
         and self.view.highlight
         and self.view.highlight.visible_boxes
-    local protect_boxes = collectProtectBoxes(hl_boxes, offset_x, offset_y, max_y)
-    local content_rect = computeContentRect(self.ui, self.view, bb_w, bb_h, offset_x, offset_y, max_y)
+    local protect_boxes = nil
+    local content_rect = nil
+    if self.style == "dim_narration" then
+        protect_boxes = collectProtectBoxes(hl_boxes, offset_x, offset_y, max_y)
+        content_rect = computeContentRect(self.ui, self.view, bb_w, bb_h, offset_x, offset_y, max_y)
+    end
 
     -- For dim_narration, keep dialogue boxes intact and pass saved highlights in
     -- opts.protect_boxes so neither dialogue nor saved highlights get dimmed.
