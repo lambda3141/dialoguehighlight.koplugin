@@ -43,7 +43,7 @@
 - **Per-book overrides:** Override enabled/disabled state (`Use global`, `Force on`, `Force off`) and quote styles per book via KOReader's `doc_settings`, with a one-tap **Reset book overrides** action.
 - **Cross-page dialogue support:** Tracks dialogue spans that cross page breaks so quotes starting on the previous page or continuing onto the next page stay highlighted cleanly.
 - **Color-aware menus:** `Text tint` and `Text tint + embolden` are greyed out on grayscale screens and skipped by the cycle-style gesture, since they would look the same as `Embolden` there.
-- **KOReader compatibility check:** If a KOReader update removes or renames an internal the plugin relies on, highlighting is turned off for that book (required internals) or the affected feature is named (optional ones), with a one-time message per KOReader version and details in the log.
+- **KOReader compatibility check:** If a KOReader update removes or renames an internal the plugin relies on, highlighting is turned off for that book (required internals) or the affected feature is named (optional ones), with a one-time message per KOReader version and details in the log. On KOReader versions too old to search across inline tags, it asks you to update, since dialogue that mixes italic or bold with normal text would otherwise be highlighted only partly or not at all.
 - **Zero-crash safety & caching:** Caches detected boxes per page/layout, skips scanning during active text selection or search, skips offscreen thumbnails, protects saved highlights, and wraps both detection and rendering in `pcall`.
 - **Gesture / Dispatcher actions:**
   - `Toggle dialogue highlight` (`toggle_dialogue_highlight`)

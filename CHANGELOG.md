@@ -2,13 +2,18 @@
 
 All notable changes to `dialoguehighlight.koplugin` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Old-KOReader search warning**: when KOReader is both missing an internal and too old to search across inline tags, the message now mentions both instead of only the missing internal. A `findText` that cannot be identified as KOReader's search wrapper no longer risks a false "too old" warning.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
 - **More quotation conventions**: `Low-high` („…“ / „…”) for German, Czech, Polish, Hungarian and Romanian; `Reversed guillemets` (»…«) for German and Danish; and `Same-sided` (”…”) for Swedish and Finnish. All are off by default and work alongside the existing styles without highlighting the narration between quotes.
 - **Quote-style detection**: **This book → Detect quote styles for this book** samples about 20 pages spread across the book, works out which quote marks its dialogue uses (including »…« vs «…» orientation, British single quotes, quotation dashes and unclosed multi-paragraph quotes), and saves them as the book's quote-style override. An opt-in **Auto-detect quote styles for new books** setting runs this once, in the background, the first time a book is opened.
 - **Ignore short quotes without punctuation** (optional, off by default): skips scare quotes and titles such as “so-called” or “The Raven” (up to a configurable 1–8 words, default 3), while short replies that carry their own punctuation, like “No.” or “Wait—”, are still highlighted.
-- **KOReader compatibility check**: on opening a book the plugin checks the KOReader internals it relies on. If a required one is missing, highlighting is turned off for that book instead of misbehaving; if an optional one is missing, the affected feature is named. Either way the details are logged and a message is shown once per KOReader version.
+- **KOReader compatibility check**: on opening a book the plugin checks the KOReader internals it relies on. If a required one is missing, highlighting is turned off for that book instead of misbehaving; if an optional one is missing, the affected feature is named. Either way the details are logged and a message is shown once per KOReader version. It also warns when KOReader is too old to search across inline tags, which leaves dialogue that mixes italic or bold with normal text only partly highlighted or not highlighted, and asks the user to update KOReader ([#2](https://github.com/lambda3141/dialoguehighlight.koplugin/issues/2)).
 
 ### Changed
 - **Color-only styles on e-ink**: `Text tint` and `Text tint + embolden` are greyed out and labelled "color screens only" when color rendering is off, the Style summary notes when a color style is being shown as Embolden, and **Cycle dialogue highlight style** skips them on grayscale screens.

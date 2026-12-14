@@ -330,6 +330,59 @@ p:reportCompatibility({ "cre.findText" }, {})
 check(#SCHEDULED == 1, "message scheduled once, got " .. #SCHEDULED)
 ''', stubs=True)
 
+    def test_compatibility_check_flags_search_without_cross_tag_matching(self) -> None:
+        self.run_lua(r'''
+local DH = require("main")
+local p = DH:new{}
+local raw = {
+    findText = true, clearSelection = true, getWordBoxesFromPositions = true, getPageFromXPointer = true,
+    getTextFromPositions = true, compareXPointers = true, getPosFromXPointer = true,
+    getAndClearRegexSearchError = true, getTextFromXPointers = true, getPageXPointer = true,
+}
+local doc = { _document = raw, provider = "crengine" }
+for _, m in ipairs({ "getDocumentRenderingHash", "getVisiblePageCount", "getVisiblePageNumberCount", "getPartialRerenderingsCount" }) do
+    doc[m] = function() end
+end
+p.ui = { document = doc }
+p.view = { registerViewModule = function() end, highlight = {} }
+
+-- Current KOReader: the wrapper forwards search_flags.
+doc.findText = function(self, pattern, origin, direction, case_insensitive, page, regex, max_hits, search_flags) end
+local req, opt, old = p:checkCompatibility()
+check(#req == 0 and #opt == 0 and #old == 0, "search_flags wrapper: nothing flagged, got " .. #req .. "/" .. #opt .. "/" .. #old)
+
+-- Older KOReader: the wrapper stops at max_hits, so cross-tag matching is unavailable.
+doc.findText = function(self, pattern, origin, direction, case_insensitive, page, regex, max_hits) end
+req, opt, old = p:checkCompatibility()
+check(#req == 0 and #opt == 0, "old wrapper is not a missing internal")
+check(#old == 1 and old[1]:find("search_flags", 1, true), "old wrapper flagged as outdated")
+
+-- Unknown shape (varargs or C function): stay quiet rather than guess.
+doc.findText = function(self, ...) end
+req, opt, old = p:checkCompatibility()
+check(#old == 0, "vararg wrapper not flagged")
+doc.findText = string.len
+req, opt, old = p:checkCompatibility()
+check(#old == 0, "C function not flagged")
+
+-- The outdated-only message tells the user to update KOReader, once.
+p.settings = NEW_SETTINGS()
+p:reportCompatibility({}, {}, { "CreDocument:findText search_flags: x" })
+p:reportCompatibility({}, {}, { "CreDocument:findText search_flags: x" })
+check(#SCHEDULED == 1, "message scheduled once, got " .. #SCHEDULED)
+SCHEDULED[1]()
+local msg = SHOWN[#SHOWN].text
+check(msg:find("Update KOReader", 1, true) ~= nil, "message asks to update KOReader: " .. msg)
+check(msg:find("report this", 1, true) == nil, "outdated-only message does not ask for a bug report")
+
+-- Combined with a missing optional internal, both are mentioned.
+p:reportCompatibility({}, { "cre.compareXPointers: overlap filtering" }, { "CreDocument:findText search_flags: x" })
+check(#SCHEDULED == 2, "new signature shows a new message")
+SCHEDULED[2]()
+msg = SHOWN[#SHOWN].text
+check(msg:find("compareXPointers", 1, true) and msg:find("Updating KOReader fixes that", 1, true), "combined message: " .. msg)
+''', stubs=True)
+
     def test_detect_book_quote_styles_saves_override(self) -> None:
         self.run_lua(r'''
 local DH = require("main")
