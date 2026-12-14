@@ -584,7 +584,95 @@ local function clampBox(box, bb_w, bb_h, expand_right)
     return x0, y0, x1, y1
 end
 
+--- Clamp a number to the 0..255 byte range.
+local function clampByte(v)
+    if v < 0 then return 0 elseif v > 255 then return 255 end
+    return v
+end
+
+--- Scale a channel's distance from the background by `k`, rounded and clamped.
+-- `ink_is_dark` is false when ink is darker than the background (light and sepia
+-- pages) and true when ink is lighter (dark pages); rounding goes half away from the
+-- background in both cases. Dimming always passes true: bg + floor((c - bg) * keep + 0.5)
+-- is the formula it uses in both modes. `ink_is_dark` is constant for a whole render,
+-- so LuaJIT hoists the branch out of the pixel loops.
+local function scaleFromBg(bgc, c, k, ink_is_dark)
+    local v
+    if ink_is_dark then
+        v = bgc + floor((c - bgc) * k + 0.5)
+    else
+        v = bgc - floor((bgc - c) * k + 0.5)
+    end
+    return clampByte(v)
+end
+
+--- Luminance distance of `lum` from the background, measured in the ink direction.
+local function inkDistance(lum, bg_lum, ink_is_dark)
+    if ink_is_dark then
+        return lum - bg_lum
+    end
+    return bg_lum - lum
+end
+
+--- Embolden one RGB pixel (shared by the fast RGB24/RGB32 paths and the generic path).
+-- `cur_dist` and `left_dist` are the ink distances (luminance distance from the
+-- background, in the ink direction) of the pixel and of its left neighbour; pass 0 as
+-- `left_dist` for the leftmost column. The pixel is first scaled away from the
+-- background by `gain`; then, channel by channel, the left neighbour scaled by `shift`
+-- wins when it is further from the background (the +1px stroke shift).
+-- The arithmetic is written out rather than calling scaleFromBg() because this runs
+-- once per ink pixel and must stay cheap when LuaJIT's JIT is unavailable.
+local function emboldenRGBPixel(cr, cg, cb, cur_dist, lr, lg, lb, left_dist, bg_r, bg_g, bg_b, gain, shift, ink_is_dark)
+    local nr, ng, nb = cr, cg, cb
+    if ink_is_dark then
+        -- Dark page: ink is lighter than the background; keep the lighter result.
+        if cur_dist >= NOISE_FLOOR then
+            nr = bg_r + floor((cr - bg_r) * gain + 0.5)
+            ng = bg_g + floor((cg - bg_g) * gain + 0.5)
+            nb = bg_b + floor((cb - bg_b) * gain + 0.5)
+            if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
+            if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
+            if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+        end
+        if left_dist >= NOISE_FLOOR then
+            local sr = bg_r + floor((lr - bg_r) * shift + 0.5)
+            local sg = bg_g + floor((lg - bg_g) * shift + 0.5)
+            local sb = bg_b + floor((lb - bg_b) * shift + 0.5)
+            if sr < 0 then sr = 0 elseif sr > 255 then sr = 255 end
+            if sg < 0 then sg = 0 elseif sg > 255 then sg = 255 end
+            if sb < 0 then sb = 0 elseif sb > 255 then sb = 255 end
+            if sr > nr then nr = sr end
+            if sg > ng then ng = sg end
+            if sb > nb then nb = sb end
+        end
+    else
+        -- Light or sepia page: ink is darker than the background; keep the darker result.
+        if cur_dist >= NOISE_FLOOR then
+            nr = bg_r - floor((bg_r - cr) * gain + 0.5)
+            ng = bg_g - floor((bg_g - cg) * gain + 0.5)
+            nb = bg_b - floor((bg_b - cb) * gain + 0.5)
+            if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
+            if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
+            if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+        end
+        if left_dist >= NOISE_FLOOR then
+            local sr = bg_r - floor((bg_r - lr) * shift + 0.5)
+            local sg = bg_g - floor((bg_g - lg) * shift + 0.5)
+            local sb = bg_b - floor((bg_b - lb) * shift + 0.5)
+            if sr < 0 then sr = 0 elseif sr > 255 then sr = 255 end
+            if sg < 0 then sg = 0 elseif sg > 255 then sg = 255 end
+            if sb < 0 then sb = 0 elseif sb > 255 then sb = 255 end
+            if sr < nr then nr = sr end
+            if sg < ng then ng = sg end
+            if sb < nb then nb = sb end
+        end
+    end
+    return nr, ng, nb
+end
+
 --- Fast TYPE_BB8 embolden path using direct uint8_t* access and precomputed LUTs.
+-- Scans each row right to left, carrying the left neighbour, and keeps whichever of
+-- (self-emboldened pixel, shifted left neighbour) is further from the background.
 local function emboldenBB8(bb, boxes, strength, bb_w, bb_h, opts)
     if bb.data == nil then return end
     local data = ffi.cast(uint8pt, bb.data)
@@ -597,71 +685,44 @@ local function emboldenBB8(bb, boxes, strength, bb_w, bb_h, opts)
     local luts = getEmboldenLUTs(strength, bg, opts)
     local self_lut = luts.self_lut
     local shift_lut = luts.shift_lut
+    -- Light/sepia keeps the darker of the two values, dark mode the lighter.
     local is_dark = luts.is_dark
 
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
         if x0 then
             local box_w = x1 - x0 + 1
-            local box_h = y1 - y0 + 1
             local row_base, step_x, step_y = getBB8Traversal(rot, pw, ph, stride, x1, y0)
-
-            if not is_dark then
-                -- Light / sepia mode: combine via min (darker wins) with left-pixel carry
-                for _ = 1, box_h do
-                    local idx = row_base
-                    local cur = data[idx]
-                    for _ = box_w - 1, 1, -1 do
-                        local lidx = idx - step_x
-                        local left = data[lidx]
-                        if cur ~= bg or left ~= bg then
-                            local s = self_lut[cur]
-                            local sh = shift_lut[left]
-                            local nv = sh < s and sh or s
-                            if nv ~= cur then
-                                data[idx] = nv
-                            end
+            for _ = y0, y1 do
+                local idx = row_base
+                local cur = data[idx]
+                for _ = box_w - 1, 1, -1 do
+                    local lidx = idx - step_x
+                    local left = data[lidx]
+                    if cur ~= bg or left ~= bg then
+                        local s = self_lut[cur]
+                        local sh = shift_lut[left]
+                        local nv = s
+                        if is_dark then
+                            if sh > s then nv = sh end
+                        elseif sh < s then
+                            nv = sh
                         end
-                        idx = lidx
-                        cur = left
-                    end
-                    -- Leftmost column x == x0: self-darkening only (no left neighbor in box)
-                    if cur ~= bg then
-                        local nv0 = self_lut[cur]
-                        if nv0 ~= cur then
-                            data[idx] = nv0
+                        if nv ~= cur then
+                            data[idx] = nv
                         end
                     end
-                    row_base = row_base + step_y
+                    idx = lidx
+                    cur = left
                 end
-            else
-                -- Dark mode: combine via max (brighter wins) with left-pixel carry
-                for _ = 1, box_h do
-                    local idx = row_base
-                    local cur = data[idx]
-                    for _ = box_w - 1, 1, -1 do
-                        local lidx = idx - step_x
-                        local left = data[lidx]
-                        if cur ~= bg or left ~= bg then
-                            local s = self_lut[cur]
-                            local sh = shift_lut[left]
-                            local nv = sh > s and sh or s
-                            if nv ~= cur then
-                                data[idx] = nv
-                            end
-                        end
-                        idx = lidx
-                        cur = left
+                -- Leftmost column x == x0: self-emboldening only (no left neighbour in box)
+                if cur ~= bg then
+                    local nv0 = self_lut[cur]
+                    if nv0 ~= cur then
+                        data[idx] = nv0
                     end
-                    -- Leftmost column x == x0
-                    if cur ~= bg then
-                        local nv0 = self_lut[cur]
-                        if nv0 ~= cur then
-                            data[idx] = nv0
-                        end
-                    end
-                    row_base = row_base + step_y
                 end
+                row_base = row_base + step_y
             end
         end
     end
@@ -690,12 +751,11 @@ local function emboldenGeneric(bb, boxes, strength, bb_w, bb_h, opts)
                         local cur = cur_c:getColor8().a
                         local nv = self_lut[cur]
                         if x > x0 then
-                            local left = bb:getPixel(x - 1, y):getColor8().a
-                            local sh = shift_lut[left]
+                            local sh = shift_lut[bb:getPixel(x - 1, y):getColor8().a]
                             if is_dark then
                                 if sh > nv then nv = sh end
-                            else
-                                if sh < nv then nv = sh end
+                            elseif sh < nv then
+                                nv = sh
                             end
                         end
                         if nv ~= cur then
@@ -725,54 +785,16 @@ local function emboldenGeneric(bb, boxes, strength, bb_w, bb_h, opts)
                 for x = x1, x0, -1 do
                     local cur_c = bb:getPixel(x, y)
                     local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
-                    local clum = cur_c:getColor8().a
-
-                    local nr, ng, nb = cr, cg, cb
-                    local changed = false
-
-                    if not is_dark then
-                        -- Light / sepia mode
-                        if bg_lum - clum >= NOISE_FLOOR then
-                            nr = max(0, min(255, bg_r - floor((bg_r - cr) * gain + 0.5)))
-                            ng = max(0, min(255, bg_g - floor((bg_g - cg) * gain + 0.5)))
-                            nb = max(0, min(255, bg_b - floor((bg_b - cb) * gain + 0.5)))
-                            changed = true
-                        end
-                        if x > x0 then
-                            local left_c = bb:getPixel(x - 1, y)
-                            local llum = left_c:getColor8().a
-                            if bg_lum - llum >= NOISE_FLOOR then
-                                local sr = max(0, min(255, bg_r - floor((bg_r - left_c:getR()) * shift + 0.5)))
-                                local sg = max(0, min(255, bg_g - floor((bg_g - left_c:getG()) * shift + 0.5)))
-                                local sb = max(0, min(255, bg_b - floor((bg_b - left_c:getB()) * shift + 0.5)))
-                                if sr < nr then nr = sr; changed = true end
-                                if sg < ng then ng = sg; changed = true end
-                                if sb < nb then nb = sb; changed = true end
-                            end
-                        end
-                    else
-                        -- Dark mode
-                        if clum - bg_lum >= NOISE_FLOOR then
-                            nr = max(0, min(255, bg_r + floor((cr - bg_r) * gain + 0.5)))
-                            ng = max(0, min(255, bg_g + floor((cg - bg_g) * gain + 0.5)))
-                            nb = max(0, min(255, bg_b + floor((cb - bg_b) * gain + 0.5)))
-                            changed = true
-                        end
-                        if x > x0 then
-                            local left_c = bb:getPixel(x - 1, y)
-                            local llum = left_c:getColor8().a
-                            if llum - bg_lum >= NOISE_FLOOR then
-                                local sr = max(0, min(255, bg_r + floor((left_c:getR() - bg_r) * shift + 0.5)))
-                                local sg = max(0, min(255, bg_g + floor((left_c:getG() - bg_g) * shift + 0.5)))
-                                local sb = max(0, min(255, bg_b + floor((left_c:getB() - bg_b) * shift + 0.5)))
-                                if sr > nr then nr = sr; changed = true end
-                                if sg > ng then ng = sg; changed = true end
-                                if sb > nb then nb = sb; changed = true end
-                            end
-                        end
+                    local cur_dist = inkDistance(cur_c:getColor8().a, bg_lum, is_dark)
+                    local lr, lg, lb, left_dist = bg_r, bg_g, bg_b, 0
+                    if x > x0 then
+                        local left_c = bb:getPixel(x - 1, y)
+                        lr, lg, lb = left_c:getR(), left_c:getG(), left_c:getB()
+                        left_dist = inkDistance(left_c:getColor8().a, bg_lum, is_dark)
                     end
-
-                    if changed and (nr ~= cr or ng ~= cg or nb ~= cb) then
+                    local nr, ng, nb = emboldenRGBPixel(cr, cg, cb, cur_dist, lr, lg, lb, left_dist,
+                        bg_r, bg_g, bg_b, gain, shift, is_dark)
+                    if nr ~= cr or ng ~= cg or nb ~= cb then
                         if has_alpha then
                             bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
                         else
@@ -796,7 +818,7 @@ local function emboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
     local stride = tonumber(bb.stride)
 
     local bg_lum, bg_r, bg_g, bg_b = detectBackgroundRGBRaw(data, rot, pw, ph, stride, bpp, bb_w, bb_h)
-    local raw_is_dark = bg_lum < 128
+    local is_dark = bg_lum < 128
     local gain, shift = resolveEmboldenParams(strength, opts)
 
     if canUseRGB32WordPath(data, stride, bpp) then
@@ -806,113 +828,45 @@ local function emboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
             local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
             if x0 then
                 local box_w = x1 - x0 + 1
-                local box_h = y1 - y0 + 1
                 local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, 4, x1, y0)
                 local row_p = row_base / 4
                 local pstep_x = step_x / 4
                 local pstep_y = step_y / 4
-
-                for _ = 1, box_h do
+                for _ = y0, y1 do
                     local pidx = row_p
                     local px = data32[pidx]
-                    local cur_bg = (band(px, 0x00FFFFFF) == bg_rgb24)
-                    local cr, cg, cb = bg_r, bg_g, bg_b
-                    local cur_dist = 0
-                    if not cur_bg then
-                        cr = band(px, 0xFF)
-                        cg = band(rshift(px, 8), 0xFF)
-                        cb = band(rshift(px, 16), 0xFF)
+                    local cr, cg, cb, cur_dist = bg_r, bg_g, bg_b, 0
+                    if band(px, 0x00FFFFFF) ~= bg_rgb24 then
+                        cr, cg, cb = band(px, 0xFF), band(rshift(px, 8), 0xFF), band(rshift(px, 16), 0xFF)
                         local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
-                        cur_dist = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
+                        cur_dist = is_dark and (clum - bg_lum) or (bg_lum - clum)
                     end
-
                     for _ = box_w - 1, 1, -1 do
                         local lpx = data32[pidx - pstep_x]
-                        local left_bg = (band(lpx, 0x00FFFFFF) == bg_rgb24)
-                        local lr, lg, lb = bg_r, bg_g, bg_b
-                        local left_dist = 0
-                        if not left_bg then
-                            lr = band(lpx, 0xFF)
-                            lg = band(rshift(lpx, 8), 0xFF)
-                            lb = band(rshift(lpx, 16), 0xFF)
+                        local lr, lg, lb, left_dist = bg_r, bg_g, bg_b, 0
+                        if band(lpx, 0x00FFFFFF) ~= bg_rgb24 then
+                            lr, lg, lb = band(lpx, 0xFF), band(rshift(lpx, 8), 0xFF), band(rshift(lpx, 16), 0xFF)
                             local llum = rshift(4898 * lr + 9618 * lg + 1869 * lb, 14)
-                            left_dist = raw_is_dark and (llum - bg_lum) or (bg_lum - llum)
+                            left_dist = is_dark and (llum - bg_lum) or (bg_lum - llum)
                         end
-
                         if cur_dist >= NOISE_FLOOR or left_dist >= NOISE_FLOOR then
-                            local nr, ng, nb = cr, cg, cb
-                            if not raw_is_dark then
-                                if cur_dist >= NOISE_FLOOR then
-                                    nr = bg_r - floor((bg_r - cr) * gain + 0.5)
-                                    ng = bg_g - floor((bg_g - cg) * gain + 0.5)
-                                    nb = bg_b - floor((bg_b - cb) * gain + 0.5)
-                                    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                                    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                                    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-                                end
-                                if left_dist >= NOISE_FLOOR then
-                                    local sr = bg_r - floor((bg_r - lr) * shift + 0.5)
-                                    local sg = bg_g - floor((bg_g - lg) * shift + 0.5)
-                                    local sb = bg_b - floor((bg_b - lb) * shift + 0.5)
-                                    if sr < 0 then sr = 0 elseif sr > 255 then sr = 255 end
-                                    if sg < 0 then sg = 0 elseif sg > 255 then sg = 255 end
-                                    if sb < 0 then sb = 0 elseif sb > 255 then sb = 255 end
-                                    if sr < nr then nr = sr end
-                                    if sg < ng then ng = sg end
-                                    if sb < nb then nb = sb end
-                                end
-                            else
-                                if cur_dist >= NOISE_FLOOR then
-                                    nr = bg_r + floor((cr - bg_r) * gain + 0.5)
-                                    ng = bg_g + floor((cg - bg_g) * gain + 0.5)
-                                    nb = bg_b + floor((cb - bg_b) * gain + 0.5)
-                                    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                                    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                                    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-                                end
-                                if left_dist >= NOISE_FLOOR then
-                                    local sr = bg_r + floor((lr - bg_r) * shift + 0.5)
-                                    local sg = bg_g + floor((lg - bg_g) * shift + 0.5)
-                                    local sb = bg_b + floor((lb - bg_b) * shift + 0.5)
-                                    if sr < 0 then sr = 0 elseif sr > 255 then sr = 255 end
-                                    if sg < 0 then sg = 0 elseif sg > 255 then sg = 255 end
-                                    if sb < 0 then sb = 0 elseif sb > 255 then sb = 255 end
-                                    if sr > nr then nr = sr end
-                                    if sg > ng then ng = sg end
-                                    if sb > nb then nb = sb end
-                                end
-                            end
+                            local nr, ng, nb = emboldenRGBPixel(cr, cg, cb, cur_dist, lr, lg, lb, left_dist,
+                                bg_r, bg_g, bg_b, gain, shift, is_dark)
                             if nr ~= cr or ng ~= cg or nb ~= cb then
                                 data32[pidx] = bor(band(px, 0xFF000000), nr, lshift(ng, 8), lshift(nb, 16))
                             end
                         end
-
                         pidx = pidx - pstep_x
-                        px = lpx
-                        cr, cg, cb = lr, lg, lb
-                        cur_dist = left_dist
+                        px, cr, cg, cb, cur_dist = lpx, lr, lg, lb, left_dist
                     end
-
-                    -- Leftmost column x == x0: self-gain only
+                    -- Leftmost column x == x0: no left neighbour inside the box
                     if cur_dist >= NOISE_FLOOR then
-                        local nr, ng, nb
-                        if not raw_is_dark then
-                            nr = bg_r - floor((bg_r - cr) * gain + 0.5)
-                            ng = bg_g - floor((bg_g - cg) * gain + 0.5)
-                            nb = bg_b - floor((bg_b - cb) * gain + 0.5)
-                        else
-                            nr = bg_r + floor((cr - bg_r) * gain + 0.5)
-                            ng = bg_g + floor((cg - bg_g) * gain + 0.5)
-                            nb = bg_b + floor((cb - bg_b) * gain + 0.5)
-                        end
-                        if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                        if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                        if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+                        local nr, ng, nb = emboldenRGBPixel(cr, cg, cb, cur_dist, cr, cg, cb, 0,
+                            bg_r, bg_g, bg_b, gain, shift, is_dark)
                         if nr ~= cr or ng ~= cg or nb ~= cb then
                             data32[pidx] = bor(band(px, 0xFF000000), nr, lshift(ng, 8), lshift(nb, 16))
                         end
                     end
-
                     row_p = row_p + pstep_y
                 end
             end
@@ -924,121 +878,109 @@ local function emboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
         if x0 then
             local box_w = x1 - x0 + 1
-            local box_h = y1 - y0 + 1
             local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, bpp, x1, y0)
-
-            for _ = 1, box_h do
+            for _ = y0, y1 do
                 local idx = row_base
                 local cr, cg, cb = data[idx], data[idx + 1], data[idx + 2]
                 local cur_dist = 0
                 if cr ~= bg_r or cg ~= bg_g or cb ~= bg_b then
                     local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
-                    cur_dist = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
+                    cur_dist = is_dark and (clum - bg_lum) or (bg_lum - clum)
                 end
-
                 for _ = box_w - 1, 1, -1 do
                     local lidx = idx - step_x
                     local lr, lg, lb = data[lidx], data[lidx + 1], data[lidx + 2]
                     local left_dist = 0
                     if lr ~= bg_r or lg ~= bg_g or lb ~= bg_b then
                         local llum = rshift(4898 * lr + 9618 * lg + 1869 * lb, 14)
-                        left_dist = raw_is_dark and (llum - bg_lum) or (bg_lum - llum)
+                        left_dist = is_dark and (llum - bg_lum) or (bg_lum - llum)
                     end
-
                     if cur_dist >= NOISE_FLOOR or left_dist >= NOISE_FLOOR then
-                        local nr, ng, nb = cr, cg, cb
-                        if not raw_is_dark then
-                            if cur_dist >= NOISE_FLOOR then
-                                nr = bg_r - floor((bg_r - cr) * gain + 0.5)
-                                ng = bg_g - floor((bg_g - cg) * gain + 0.5)
-                                nb = bg_b - floor((bg_b - cb) * gain + 0.5)
-                                if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                                if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                                if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-                            end
-                            if left_dist >= NOISE_FLOOR then
-                                local sr = bg_r - floor((bg_r - lr) * shift + 0.5)
-                                local sg = bg_g - floor((bg_g - lg) * shift + 0.5)
-                                local sb = bg_b - floor((bg_b - lb) * shift + 0.5)
-                                if sr < 0 then sr = 0 elseif sr > 255 then sr = 255 end
-                                if sg < 0 then sg = 0 elseif sg > 255 then sg = 255 end
-                                if sb < 0 then sb = 0 elseif sb > 255 then sb = 255 end
-                                if sr < nr then nr = sr end
-                                if sg < ng then ng = sg end
-                                if sb < nb then nb = sb end
-                            end
-                        else
-                            if cur_dist >= NOISE_FLOOR then
-                                nr = bg_r + floor((cr - bg_r) * gain + 0.5)
-                                ng = bg_g + floor((cg - bg_g) * gain + 0.5)
-                                nb = bg_b + floor((cb - bg_b) * gain + 0.5)
-                                if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                                if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                                if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-                            end
-                            if left_dist >= NOISE_FLOOR then
-                                local sr = bg_r + floor((lr - bg_r) * shift + 0.5)
-                                local sg = bg_g + floor((lg - bg_g) * shift + 0.5)
-                                local sb = bg_b + floor((lb - bg_b) * shift + 0.5)
-                                if sr < 0 then sr = 0 elseif sr > 255 then sr = 255 end
-                                if sg < 0 then sg = 0 elseif sg > 255 then sg = 255 end
-                                if sb < 0 then sb = 0 elseif sb > 255 then sb = 255 end
-                                if sr > nr then nr = sr end
-                                if sg > ng then ng = sg end
-                                if sb > nb then nb = sb end
-                            end
-                        end
+                        local nr, ng, nb = emboldenRGBPixel(cr, cg, cb, cur_dist, lr, lg, lb, left_dist,
+                            bg_r, bg_g, bg_b, gain, shift, is_dark)
                         if nr ~= cr or ng ~= cg or nb ~= cb then
                             data[idx] = nr
                             data[idx + 1] = ng
                             data[idx + 2] = nb
                         end
                     end
-
                     idx = lidx
-                    cr, cg, cb = lr, lg, lb
-                    cur_dist = left_dist
+                    cr, cg, cb, cur_dist = lr, lg, lb, left_dist
                 end
-
-                -- Leftmost column x == x0
+                -- Leftmost column x == x0: no left neighbour inside the box
                 if cur_dist >= NOISE_FLOOR then
-                    local nr, ng, nb
-                    if not raw_is_dark then
-                        nr = bg_r - floor((bg_r - cr) * gain + 0.5)
-                        ng = bg_g - floor((bg_g - cg) * gain + 0.5)
-                        nb = bg_b - floor((bg_b - cb) * gain + 0.5)
-                    else
-                        nr = bg_r + floor((cr - bg_r) * gain + 0.5)
-                        ng = bg_g + floor((cg - bg_g) * gain + 0.5)
-                        nb = bg_b + floor((cb - bg_b) * gain + 0.5)
-                    end
-                    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+                    local nr, ng, nb = emboldenRGBPixel(cr, cg, cb, cur_dist, cr, cg, cb, 0,
+                        bg_r, bg_g, bg_b, gain, shift, is_dark)
                     if nr ~= cr or ng ~= cg or nb ~= cb then
                         data[idx] = nr
                         data[idx + 1] = ng
                         data[idx + 2] = nb
                     end
                 end
-
                 row_base = row_base + step_y
             end
         end
     end
 end
 
-local function renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
-    if bb:getType() == TYPE_BB8 then
-        emboldenBB8(bb, boxes, strength, bb_w, bb_h, opts)
-    else
-        local bpp = getFastRGBBpp(bb)
-        if bpp then
-            emboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
-        else
-            emboldenGeneric(bb, boxes, strength, bb_w, bb_h, opts)
-        end
+--- Run `bb8_fn`, `rgb_fast_fn` (with bpp appended) or `generic_fn` for the buffer type.
+local function renderByBufferType(bb8_fn, rgb_fast_fn, generic_fn, bb, boxes, strength, bb_w, bb_h, opts)
+    if bb8_fn and bb:getType() == TYPE_BB8 then
+        return bb8_fn(bb, boxes, strength, bb_w, bb_h, opts)
     end
+    local bpp = getFastRGBBpp(bb)
+    if bpp then
+        return rgb_fast_fn(bb, boxes, strength, bb_w, bb_h, opts, bpp)
+    end
+    return generic_fn(bb, boxes, strength, bb_w, bb_h, opts)
+end
+
+local function renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+    renderByBufferType(emboldenBB8, emboldenRGBFast, emboldenGeneric, bb, boxes, strength, bb_w, bb_h, opts)
+end
+
+--- Pick the preset ink color for the visible background, in the buffer's own color space.
+-- `invert` is true when what is shown on screen is the inverse of the buffer contents
+-- (night mode applied at blit time or by the display hardware).
+local function resolveInkPresetRGB(raw_is_dark, invert, opts)
+    -- Written as an if/else: the `a and (not b) or b` idiom returns b when both are
+    -- true, which picked the dark-page palette for a light visible page.
+    local visible_is_dark = raw_is_dark
+    if invert then
+        visible_is_dark = not raw_is_dark
+    end
+    local preset = resolveColorPreset(opts)
+    local rgb = visible_is_dark and preset.dark or preset.light
+    local r, g, b = rgb[1], rgb[2], rgb[3]
+    if invert then
+        r, g, b = 255 - r, 255 - g, 255 - b
+    end
+    return r, g, b
+end
+
+--- True when getPixel/setPixel values are the inverse of what is displayed:
+-- non-Android SW-invert RGB night mode (getInverse() == 1, canUseCbb() == false),
+-- or HW-inverted e-ink night mode.
+local function isGenericInverted(bb, opts)
+    return (bb:getInverse() == 1 and not bb:canUseCbb())
+        or (opts ~= nil and opts.hw_night_mode == true)
+end
+
+--- Tint one ink pixel toward the target ink color, keeping its anti-aliasing level.
+local function tintRGBPixel(cr, cg, cb, ink_dist, inv_max_ink, bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg, tint_mix)
+    local alpha = ink_dist * inv_max_ink
+    if alpha > 1.0 then alpha = 1.0 end
+    -- Same-strength ink in the target color, then blended toward it by tint_mix.
+    local ir = bg_r + dr_bg * alpha
+    local ig = bg_g + dg_bg * alpha
+    local ib = bg_b + db_bg * alpha
+    local nr = floor(cr + (ir - cr) * tint_mix + 0.5)
+    local ng = floor(cg + (ig - cg) * tint_mix + 0.5)
+    local nb = floor(cb + (ib - cb) * tint_mix + 0.5)
+    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
+    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
+    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+    return nr, ng, nb
 end
 
 --- Fast direct FFI RGB24/RGB32 text color tinting across all 4 rotations.
@@ -1061,17 +1003,8 @@ local function tintRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
     local max_ink = raw_is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
     local inv_max_ink = 1.0 / max_ink
 
-    local hw_inv = isHWInverted(bb, opts)
-    local visible_is_dark = hw_inv and (not raw_is_dark) or raw_is_dark
-
-    local preset = resolveColorPreset(opts)
-    local rgb = visible_is_dark and preset.dark or preset.light
-    local tr, tg, tb = rgb[1], rgb[2], rgb[3]
-    if hw_inv then
-        tr, tg, tb = 255 - tr, 255 - tg, 255 - tb
-    end
+    local tr, tg, tb = resolveInkPresetRGB(raw_is_dark, isHWInverted(bb, opts), opts)
     local tint_mix = resolveTintMix(strength, opts)
-
     local dr_bg = tr - bg_r
     local dg_bg = tg - bg_g
     local db_bg = tb - bg_b
@@ -1082,37 +1015,21 @@ local function tintRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
         for i = 1, #boxes do
             local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
             if x0 then
-                local box_w = x1 - x0 + 1
-                local box_h = y1 - y0 + 1
                 local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, 4, x0, y0)
                 local row_p = row_base / 4
                 local pstep_x = step_x / 4
                 local pstep_y = step_y / 4
-                for _ = 1, box_h do
+                for _ = y0, y1 do
                     local pidx = row_p
-                    for _ = 1, box_w do
+                    for _ = x0, x1 do
                         local px = data32[pidx]
                         if band(px, 0x00FFFFFF) ~= bg_rgb24 then
-                            local cr = band(px, 0xFF)
-                            local cg = band(rshift(px, 8), 0xFF)
-                            local cb = band(rshift(px, 16), 0xFF)
+                            local cr, cg, cb = band(px, 0xFF), band(rshift(px, 8), 0xFF), band(rshift(px, 16), 0xFF)
                             local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
                             local ink_dist = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
                             if ink_dist >= NOISE_FLOOR then
-                                local alpha = ink_dist * inv_max_ink
-                                if alpha > 1.0 then alpha = 1.0 end
-
-                                local ir = bg_r + dr_bg * alpha
-                                local ig = bg_g + dg_bg * alpha
-                                local ib = bg_b + db_bg * alpha
-
-                                local nr = floor(cr + (ir - cr) * tint_mix + 0.5)
-                                local ng = floor(cg + (ig - cg) * tint_mix + 0.5)
-                                local nb = floor(cb + (ib - cb) * tint_mix + 0.5)
-                                if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                                if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                                if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-
+                                local nr, ng, nb = tintRGBPixel(cr, cg, cb, ink_dist, inv_max_ink,
+                                    bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg, tint_mix)
                                 if nr ~= cr or ng ~= cg or nb ~= cb then
                                     data32[pidx] = bor(band(px, 0xFF000000), nr, lshift(ng, 8), lshift(nb, 16))
                                 end
@@ -1130,33 +1047,17 @@ local function tintRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
         if x0 then
-            local box_w = x1 - x0 + 1
-            local box_h = y1 - y0 + 1
             local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, bpp, x0, y0)
-            for _ = 1, box_h do
+            for _ = y0, y1 do
                 local idx = row_base
-                for _ = 1, box_w do
-                    local cr = data[idx]
-                    local cg = data[idx + 1]
-                    local cb = data[idx + 2]
+                for _ = x0, x1 do
+                    local cr, cg, cb = data[idx], data[idx + 1], data[idx + 2]
                     if cr ~= bg_r or cg ~= bg_g or cb ~= bg_b then
                         local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
                         local ink_dist = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
                         if ink_dist >= NOISE_FLOOR then
-                            local alpha = ink_dist * inv_max_ink
-                            if alpha > 1.0 then alpha = 1.0 end
-
-                            local ir = bg_r + dr_bg * alpha
-                            local ig = bg_g + dg_bg * alpha
-                            local ib = bg_b + db_bg * alpha
-
-                            local nr = floor(cr + (ir - cr) * tint_mix + 0.5)
-                            local ng = floor(cg + (ig - cg) * tint_mix + 0.5)
-                            local nb = floor(cb + (ib - cb) * tint_mix + 0.5)
-                            if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                            if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                            if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-
+                            local nr, ng, nb = tintRGBPixel(cr, cg, cb, ink_dist, inv_max_ink,
+                                bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg, tint_mix)
                             if nr ~= cr or ng ~= cg or nb ~= cb then
                                 data[idx] = nr
                                 data[idx + 1] = ng
@@ -1172,42 +1073,16 @@ local function tintRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
     end
 end
 
---- Render RGB text color tinting, preserving anti-aliasing against the detected background.
--- Falls back to embolden on non-RGB buffers.
-local function renderTint(bb, boxes, strength, bb_w, bb_h, opts)
-    if not bb:isRGB() then
-        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
-        return
-    end
-
-    local bpp = getFastRGBBpp(bb)
-    if bpp then
-        tintRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
-        return
-    end
-
+--- Generic RGB16/other RGB text tinting via getPixel/setPixel.
+local function tintGeneric(bb, boxes, strength, bb_w, bb_h, opts)
     local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
     local is_dark = bg_lum < 128
     local max_ink = is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
     local inv_max_ink = 1.0 / max_ink
 
-    -- On non-Android SW-invert RGB devices (getInverse() == 1, canUseCbb() == false),
-    -- getPixel/setPixel invert relative to raw display memory, so flip visible-dark
-    -- selection and pre-invert the target RGB in getPixel/setPixel space.
-    local sw_inv = (bb:getInverse() == 1 and not bb:canUseCbb())
-    local hw_night = (opts ~= nil and opts.hw_night_mode == true)
-    local inv_target = sw_inv or hw_night
-    local visible_is_dark = inv_target and (not is_dark) or is_dark
-
-    local preset = resolveColorPreset(opts)
-    local rgb = visible_is_dark and preset.dark or preset.light
-    local tr, tg, tb = rgb[1], rgb[2], rgb[3]
-    if inv_target then
-        tr, tg, tb = 255 - tr, 255 - tg, 255 - tb
-    end
+    local tr, tg, tb = resolveInkPresetRGB(is_dark, isGenericInverted(bb, opts), opts)
     local tint_mix = resolveTintMix(strength, opts)
     local has_alpha = (bb:getType() == TYPE_BBRGB32)
-
     local dr_bg = tr - bg_r
     local dg_bg = tg - bg_g
     local db_bg = tb - bg_b
@@ -1218,21 +1093,11 @@ local function renderTint(bb, boxes, strength, bb_w, bb_h, opts)
             for y = y0, y1 do
                 for x = x0, x1 do
                     local cur_c = bb:getPixel(x, y)
-                    local clum = cur_c:getColor8().a
-                    local ink_dist = is_dark and (clum - bg_lum) or (bg_lum - clum)
+                    local ink_dist = inkDistance(cur_c:getColor8().a, bg_lum, is_dark)
                     if ink_dist >= NOISE_FLOOR then
-                        local alpha = ink_dist * inv_max_ink
-                        if alpha > 1.0 then alpha = 1.0 end
-
                         local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
-                        local ir = bg_r + dr_bg * alpha
-                        local ig = bg_g + dg_bg * alpha
-                        local ib = bg_b + db_bg * alpha
-
-                        local nr = max(0, min(255, floor(cr + (ir - cr) * tint_mix + 0.5)))
-                        local ng = max(0, min(255, floor(cg + (ig - cg) * tint_mix + 0.5)))
-                        local nb = max(0, min(255, floor(cb + (ib - cb) * tint_mix + 0.5)))
-
+                        local nr, ng, nb = tintRGBPixel(cr, cg, cb, ink_dist, inv_max_ink,
+                            bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg, tint_mix)
                         if nr ~= cr or ng ~= cg or nb ~= cb then
                             if has_alpha then
                                 bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
@@ -1245,6 +1110,58 @@ local function renderTint(bb, boxes, strength, bb_w, bb_h, opts)
             end
         end
     end
+end
+
+--- Render RGB text color tinting, preserving anti-aliasing against the detected background.
+-- Falls back to embolden on non-RGB buffers.
+local function renderTint(bb, boxes, strength, bb_w, bb_h, opts)
+    if not bb:isRGB() then
+        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+        return
+    end
+    renderByBufferType(nil, tintRGBFast, tintGeneric, bb, boxes, strength, bb_w, bb_h, opts)
+end
+
+--- Tint + embolden one pixel. The effective ink distance is the pixel's own distance
+-- scaled by `gain`, or the left neighbour's scaled by `shift` when that is larger; the
+-- new color blends the background toward the tinted full-ink target by that amount.
+-- Returns nil when neither the pixel nor its left neighbour is ink (pass 0 as
+-- `left_dist` for the leftmost column).
+local function tintEmboldenPixel(cur_dist, left_dist, gain, shift, inv_max_ink, bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg)
+    local eff_dist = 0
+    if cur_dist >= NOISE_FLOOR then
+        eff_dist = cur_dist * gain
+    end
+    if left_dist >= NOISE_FLOOR then
+        local sh_dist = left_dist * shift
+        if sh_dist > eff_dist then
+            eff_dist = sh_dist
+        end
+    end
+    if eff_dist <= 0 then
+        return nil
+    end
+    local alpha = eff_dist * inv_max_ink
+    if alpha > 1.0 then alpha = 1.0 end
+    local nr = floor(bg_r + dr_bg * alpha + 0.5)
+    local ng = floor(bg_g + dg_bg * alpha + 0.5)
+    local nb = floor(bg_b + db_bg * alpha + 0.5)
+    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
+    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
+    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+    return nr, ng, nb
+end
+
+--- Shared setup for tint + embolden: returns the deltas from background to the
+-- full-ink target, which blends neutral ink (0 or 255) toward the preset by tint_mix.
+local function resolveTintEmboldenTarget(raw_is_dark, invert, strength, opts, bg_r, bg_g, bg_b)
+    local tint_mix = resolveTintMix(strength, opts)
+    local pr, pg, pb = resolveInkPresetRGB(raw_is_dark, invert, opts)
+    local neutral = raw_is_dark and 255 or 0
+    local target_r = neutral + (pr - neutral) * tint_mix
+    local target_g = neutral + (pg - neutral) * tint_mix
+    local target_b = neutral + (pb - neutral) * tint_mix
+    return target_r - bg_r, target_g - bg_g, target_b - bg_b
 end
 
 --- Fast direct FFI RGB24/RGB32 combined tint and embolden across all 4 rotations.
@@ -1262,27 +1179,9 @@ local function tintEmboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
     local max_ink = raw_is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
     local inv_max_ink = 1.0 / max_ink
 
-    local hw_inv = isHWInverted(bb, opts)
-    local visible_is_dark = hw_inv and (not raw_is_dark) or raw_is_dark
-
     local gain, shift = resolveEmboldenParams(strength, opts)
-    local tint_mix = resolveTintMix(strength, opts)
-    local preset = resolveColorPreset(opts)
-    local rgb = visible_is_dark and preset.dark or preset.light
-    local pr, pg, pb = rgb[1], rgb[2], rgb[3]
-    if hw_inv then
-        pr, pg, pb = 255 - pr, 255 - pg, 255 - pb
-    end
-
-    -- Effective full-ink target blends raw neutral ink (0 or 255) toward preset by tint_mix
-    local neutral = raw_is_dark and 255 or 0
-    local target_r = neutral + (pr - neutral) * tint_mix
-    local target_g = neutral + (pg - neutral) * tint_mix
-    local target_b = neutral + (pb - neutral) * tint_mix
-
-    local dr_bg = target_r - bg_r
-    local dg_bg = target_g - bg_g
-    local db_bg = target_b - bg_b
+    local dr_bg, dg_bg, db_bg = resolveTintEmboldenTarget(raw_is_dark, isHWInverted(bb, opts),
+        strength, opts, bg_r, bg_g, bg_b)
 
     if canUseRGB32WordPath(data, stride, bpp) then
         local data32 = ffi.cast(int32pt, data)
@@ -1291,90 +1190,47 @@ local function tintEmboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
             local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
             if x0 then
                 local box_w = x1 - x0 + 1
-                local box_h = y1 - y0 + 1
                 local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, 4, x1, y0)
                 local row_p = row_base / 4
                 local pstep_x = step_x / 4
                 local pstep_y = step_y / 4
-
-                for _ = 1, box_h do
+                for _ = y0, y1 do
                     local pidx = row_p
                     local px = data32[pidx]
                     local cur_dist = 0
                     if band(px, 0x00FFFFFF) ~= bg_rgb24 then
-                        local clum = rshift(
-                            4898 * band(px, 0xFF)
-                                + 9618 * band(rshift(px, 8), 0xFF)
-                                + 1869 * band(rshift(px, 16), 0xFF),
-                            14
-                        )
+                        local clum = rshift(4898 * band(px, 0xFF) + 9618 * band(rshift(px, 8), 0xFF) + 1869 * band(rshift(px, 16), 0xFF), 14)
                         cur_dist = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
                     end
-
                     for _ = box_w - 1, 1, -1 do
                         local lpx = data32[pidx - pstep_x]
                         local left_dist = 0
                         if band(lpx, 0x00FFFFFF) ~= bg_rgb24 then
-                            local llum = rshift(
-                                4898 * band(lpx, 0xFF)
-                                    + 9618 * band(rshift(lpx, 8), 0xFF)
-                                    + 1869 * band(rshift(lpx, 16), 0xFF),
-                                14
-                            )
+                            local llum = rshift(4898 * band(lpx, 0xFF) + 9618 * band(rshift(lpx, 8), 0xFF) + 1869 * band(rshift(lpx, 16), 0xFF), 14)
                             left_dist = raw_is_dark and (llum - bg_lum) or (bg_lum - llum)
                         end
-
-                        local eff_dist = 0
-                        if cur_dist >= NOISE_FLOOR then
-                            eff_dist = cur_dist * gain
-                        end
-                        if left_dist >= NOISE_FLOOR then
-                            local sh_dist = left_dist * shift
-                            if sh_dist > eff_dist then
-                                eff_dist = sh_dist
+                        if cur_dist >= NOISE_FLOOR or left_dist >= NOISE_FLOOR then
+                            local nr, ng, nb = tintEmboldenPixel(cur_dist, left_dist, gain, shift, inv_max_ink,
+                                bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg)
+                            if nr then
+                                local new_rgb24 = bor(nr, lshift(ng, 8), lshift(nb, 16))
+                                if new_rgb24 ~= band(px, 0x00FFFFFF) then
+                                    data32[pidx] = bor(band(px, 0xFF000000), new_rgb24)
+                                end
                             end
                         end
-
-                        if eff_dist > 0 then
-                            local alpha = eff_dist * inv_max_ink
-                            if alpha > 1.0 then alpha = 1.0 end
-
-                            local nr = floor(bg_r + dr_bg * alpha + 0.5)
-                            local ng = floor(bg_g + dg_bg * alpha + 0.5)
-                            local nb = floor(bg_b + db_bg * alpha + 0.5)
-                            if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                            if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                            if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-
-                            local new_rgb24 = bor(nr, lshift(ng, 8), lshift(nb, 16))
-                            if new_rgb24 ~= band(px, 0x00FFFFFF) then
-                                data32[pidx] = bor(band(px, 0xFF000000), new_rgb24)
-                            end
-                        end
-
                         pidx = pidx - pstep_x
-                        px = lpx
-                        cur_dist = left_dist
+                        px, cur_dist = lpx, left_dist
                     end
-
-                    -- Leftmost column x == x0: self-gain only (no left neighbor in box)
+                    -- Leftmost column x == x0: self-gain only (no left neighbour in box)
                     if cur_dist >= NOISE_FLOOR then
-                        local alpha = (cur_dist * gain) * inv_max_ink
-                        if alpha > 1.0 then alpha = 1.0 end
-
-                        local nr = floor(bg_r + dr_bg * alpha + 0.5)
-                        local ng = floor(bg_g + dg_bg * alpha + 0.5)
-                        local nb = floor(bg_b + db_bg * alpha + 0.5)
-                        if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                        if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                        if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-
+                        local nr, ng, nb = tintEmboldenPixel(cur_dist, 0, gain, shift, inv_max_ink,
+                            bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg)
                         local new_rgb24 = bor(nr, lshift(ng, 8), lshift(nb, 16))
                         if new_rgb24 ~= band(px, 0x00FFFFFF) then
                             data32[pidx] = bor(band(px, 0xFF000000), new_rgb24)
                         end
                     end
-
                     row_p = row_p + pstep_y
                 end
             end
@@ -1386,133 +1242,62 @@ local function tintEmboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
         if x0 then
             local box_w = x1 - x0 + 1
-            local box_h = y1 - y0 + 1
             local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, bpp, x1, y0)
-
-            for _ = 1, box_h do
+            for _ = y0, y1 do
                 local idx = row_base
-                local cr = data[idx]
-                local cg = data[idx + 1]
-                local cb = data[idx + 2]
+                local cr, cg, cb = data[idx], data[idx + 1], data[idx + 2]
                 local cur_dist = 0
                 if cr ~= bg_r or cg ~= bg_g or cb ~= bg_b then
                     local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
                     cur_dist = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
                 end
-
                 for _ = box_w - 1, 1, -1 do
                     local lidx = idx - step_x
-                    local lr = data[lidx]
-                    local lg = data[lidx + 1]
-                    local lb = data[lidx + 2]
+                    local lr, lg, lb = data[lidx], data[lidx + 1], data[lidx + 2]
                     local left_dist = 0
                     if lr ~= bg_r or lg ~= bg_g or lb ~= bg_b then
                         local llum = rshift(4898 * lr + 9618 * lg + 1869 * lb, 14)
                         left_dist = raw_is_dark and (llum - bg_lum) or (bg_lum - llum)
                     end
-
-                    local eff_dist = 0
-                    if cur_dist >= NOISE_FLOOR then
-                        eff_dist = cur_dist * gain
-                    end
-                    if left_dist >= NOISE_FLOOR then
-                        local sh_dist = left_dist * shift
-                        if sh_dist > eff_dist then
-                            eff_dist = sh_dist
-                        end
-                    end
-
-                    if eff_dist > 0 then
-                        local alpha = eff_dist * inv_max_ink
-                        if alpha > 1.0 then alpha = 1.0 end
-
-                        local nr = floor(bg_r + dr_bg * alpha + 0.5)
-                        local ng = floor(bg_g + dg_bg * alpha + 0.5)
-                        local nb = floor(bg_b + db_bg * alpha + 0.5)
-                        if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                        if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                        if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-
-                        if nr ~= cr or ng ~= cg or nb ~= cb then
+                    if cur_dist >= NOISE_FLOOR or left_dist >= NOISE_FLOOR then
+                        local nr, ng, nb = tintEmboldenPixel(cur_dist, left_dist, gain, shift, inv_max_ink,
+                            bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg)
+                        if nr and (nr ~= cr or ng ~= cg or nb ~= cb) then
                             data[idx] = nr
                             data[idx + 1] = ng
                             data[idx + 2] = nb
                         end
                     end
-
                     idx = lidx
-                    cr, cg, cb = lr, lg, lb
-                    cur_dist = left_dist
+                    cr, cg, cb, cur_dist = lr, lg, lb, left_dist
                 end
-
                 -- Leftmost column x == x0: self-gain only
                 if cur_dist >= NOISE_FLOOR then
-                    local alpha = (cur_dist * gain) * inv_max_ink
-                    if alpha > 1.0 then alpha = 1.0 end
-
-                    local nr = floor(bg_r + dr_bg * alpha + 0.5)
-                    local ng = floor(bg_g + dg_bg * alpha + 0.5)
-                    local nb = floor(bg_b + db_bg * alpha + 0.5)
-                    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-
+                    local nr, ng, nb = tintEmboldenPixel(cur_dist, 0, gain, shift, inv_max_ink,
+                        bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg)
                     if nr ~= cr or ng ~= cg or nb ~= cb then
                         data[idx] = nr
                         data[idx + 1] = ng
                         data[idx + 2] = nb
                     end
                 end
-
                 row_base = row_base + step_y
             end
         end
     end
 end
 
---- Render combined RGB text color tinting and emboldening in a single pass.
--- Falls back to embolden on non-RGB buffers.
-local function renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
-    if not bb:isRGB() then
-        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
-        return
-    end
-
-    local bpp = getFastRGBBpp(bb)
-    if bpp then
-        tintEmboldenRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
-        return
-    end
-
+--- Generic RGB16/other RGB tint + embolden via getPixel/setPixel.
+local function tintEmboldenGeneric(bb, boxes, strength, bb_w, bb_h, opts)
     local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
     local is_dark = bg_lum < 128
     local max_ink = is_dark and max(255 - bg_lum, 1) or max(bg_lum, 1)
     local inv_max_ink = 1.0 / max_ink
 
-    local sw_inv = (bb:getInverse() == 1 and not bb:canUseCbb())
-    local hw_night = (opts ~= nil and opts.hw_night_mode == true)
-    local inv_target = sw_inv or hw_night
-    local visible_is_dark = inv_target and (not is_dark) or is_dark
-
     local gain, shift = resolveEmboldenParams(strength, opts)
-    local tint_mix = resolveTintMix(strength, opts)
-    local preset = resolveColorPreset(opts)
-    local rgb = visible_is_dark and preset.dark or preset.light
-    local pr, pg, pb = rgb[1], rgb[2], rgb[3]
-    if inv_target then
-        pr, pg, pb = 255 - pr, 255 - pg, 255 - pb
-    end
+    local dr_bg, dg_bg, db_bg = resolveTintEmboldenTarget(is_dark, isGenericInverted(bb, opts),
+        strength, opts, bg_r, bg_g, bg_b)
     local has_alpha = (bb:getType() == TYPE_BBRGB32)
-
-    -- Effective full-ink target blends neutral ink (0 or 255) toward preset by tint_mix
-    local neutral = is_dark and 255 or 0
-    local target_r = neutral + (pr - neutral) * tint_mix
-    local target_g = neutral + (pg - neutral) * tint_mix
-    local target_b = neutral + (pb - neutral) * tint_mix
-
-    local dr_bg = target_r - bg_r
-    local dg_bg = target_g - bg_g
-    local db_bg = target_b - bg_b
 
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, true)
@@ -1520,34 +1305,15 @@ local function renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
             for y = y0, y1 do
                 for x = x1, x0, -1 do
                     local cur_c = bb:getPixel(x, y)
-                    local clum = cur_c:getColor8().a
-                    local cur_dist = is_dark and (clum - bg_lum) or (bg_lum - clum)
-
-                    local eff_dist = 0
-                    if cur_dist >= NOISE_FLOOR then
-                        eff_dist = cur_dist * gain
-                    end
+                    local cur_dist = inkDistance(cur_c:getColor8().a, bg_lum, is_dark)
+                    local left_dist = 0
                     if x > x0 then
-                        local left_c = bb:getPixel(x - 1, y)
-                        local llum = left_c:getColor8().a
-                        local left_dist = is_dark and (llum - bg_lum) or (bg_lum - llum)
-                        if left_dist >= NOISE_FLOOR then
-                            local sh_dist = left_dist * shift
-                            if sh_dist > eff_dist then
-                                eff_dist = sh_dist
-                            end
-                        end
+                        left_dist = inkDistance(bb:getPixel(x - 1, y):getColor8().a, bg_lum, is_dark)
                     end
-
-                    if eff_dist > 0 then
-                        local alpha = eff_dist * inv_max_ink
-                        if alpha > 1.0 then alpha = 1.0 end
-
+                    local nr, ng, nb = tintEmboldenPixel(cur_dist, left_dist, gain, shift, inv_max_ink,
+                        bg_r, bg_g, bg_b, dr_bg, dg_bg, db_bg)
+                    if nr then
                         local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
-                        local nr = max(0, min(255, floor(bg_r + dr_bg * alpha + 0.5)))
-                        local ng = max(0, min(255, floor(bg_g + dg_bg * alpha + 0.5)))
-                        local nb = max(0, min(255, floor(bg_b + db_bg * alpha + 0.5)))
-
                         if nr ~= cr or ng ~= cg or nb ~= cb then
                             if has_alpha then
                                 bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
@@ -1560,6 +1326,16 @@ local function renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
             end
         end
     end
+end
+
+--- Render combined RGB text color tinting and emboldening in a single pass.
+-- Falls back to embolden on non-RGB buffers.
+local function renderTintEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+    if not bb:isRGB() then
+        renderEmbolden(bb, boxes, strength, bb_w, bb_h, opts)
+        return
+    end
+    renderByBufferType(nil, tintEmboldenRGBFast, tintEmboldenGeneric, bb, boxes, strength, bb_w, bb_h, opts)
 end
 
 --- Detect whether drawing operations (darkenRect/lightenRect/paintRect) see a dark background.
@@ -1586,25 +1362,29 @@ local function detectVisibleIsDark(bb, bb_w, bb_h)
     return bg_lum < 128
 end
 
+--- Preset color for drawing primitives (blendRectRGB32 / paintRectRGB32), chosen for
+-- the visible background and pre-inverted when the buffer or display is inverted.
+local function resolveDrawPresetRGB(bb, bb_w, bb_h, opts)
+    local hw_night = (opts ~= nil and opts.hw_night_mode == true)
+    local visible_is_dark = detectVisibleIsDark(bb, bb_w, bb_h)
+    if hw_night then
+        visible_is_dark = not visible_is_dark
+    end
+    local preset = resolveColorPreset(opts)
+    local rgb = visible_is_dark and preset.dark or preset.light
+    local r, g, b = rgb[1], rgb[2], rgb[3]
+    if bb:getInverse() == 1 or hw_night then
+        r, g, b = 255 - r, 255 - g, 255 - b
+    end
+    return r, g, b
+end
+
 --- Render subtle/medium/strong background shading over each box.
 local function renderShade(bb, boxes, strength, bb_w, bb_h, opts)
-    local is_rgb = bb:isRGB()
-
-    if is_rgb and bb.blendRectRGB32 then
-        local hw_night = (opts ~= nil and opts.hw_night_mode == true)
-        local visible_is_dark = detectVisibleIsDark(bb, bb_w, bb_h)
-        if hw_night then
-            visible_is_dark = not visible_is_dark
-        end
-        local preset = resolveColorPreset(opts)
-        local rgb = visible_is_dark and preset.dark or preset.light
-        local r, g, b = rgb[1], rgb[2], rgb[3]
-        if bb:getInverse() == 1 or hw_night then
-            r, g, b = 255 - r, 255 - g, 255 - b
-        end
+    if bb:isRGB() and bb.blendRectRGB32 then
+        local r, g, b = resolveDrawPresetRGB(bb, bb_w, bb_h, opts)
         local alpha = resolveShadeAlpha(strength, opts, true)
         local shade_color = ColorRGB32(r, g, b, floor(alpha * 255 + 0.5))
-
         for i = 1, #boxes do
             local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
             if x0 then
@@ -1637,17 +1417,7 @@ local function renderUnderline(bb, boxes, strength, bb_w, bb_h, opts)
     local use_rgb = bb:isRGB() and bb.paintRectRGB32 ~= nil
     local color
     if use_rgb then
-        local hw_night = (opts ~= nil and opts.hw_night_mode == true)
-        local visible_is_dark = detectVisibleIsDark(bb, bb_w, bb_h)
-        if hw_night then
-            visible_is_dark = not visible_is_dark
-        end
-        local preset = resolveColorPreset(opts)
-        local rgb = visible_is_dark and preset.dark or preset.light
-        local r, g, b = rgb[1], rgb[2], rgb[3]
-        if bb:getInverse() == 1 or hw_night then
-            r, g, b = 255 - r, 255 - g, 255 - b
-        end
+        local r, g, b = resolveDrawPresetRGB(bb, bb_w, bb_h, opts)
         color = ColorRGB32(r, g, b, 0xFF)
     else
         local is_dark = detectEffectiveIsDark(bb, bb_w, bb_h)
@@ -1885,6 +1655,36 @@ local function dimBB8RowSpan(data, base_align, row_base, cx0, step_x, contiguous
     end
 end
 
+--- Call fn(y, x_start, x_end) for every horizontal run of the content region
+-- [cx0..cx1] x [cy0..cy1] not covered by a dialogue box or protected box, row by row
+-- from top to bottom and left to right within each row.
+local function forEachUnprotectedSpan(boxes, protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h, fn)
+    local p_count, px0, py0, px1, py1, min_py, max_py = collectProtectedBoxes(
+        boxes, protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h
+    )
+    local seg_x0, seg_x1 = {}, {}
+    for y = cy0, cy1 do
+        local seg_n = 0
+        if y >= min_py and y <= max_py then
+            seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
+        end
+        local cursor = cx0
+        for k = 1, seg_n do
+            local sx0 = seg_x0[k]
+            if sx0 > cursor then
+                fn(y, cursor, sx0 - 1)
+            end
+            local after = seg_x1[k] + 1
+            if after > cursor then
+                cursor = after
+            end
+        end
+        if cursor <= cx1 then
+            fn(y, cursor, cx1)
+        end
+    end
+end
+
 --- Fast TYPE_BB8 dim_narration path with all 4 rotations, 4-byte int32_t background skip,
 -- and scanline interval skipping.
 local function dimNarrationBB8(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
@@ -1897,57 +1697,29 @@ local function dimNarrationBB8(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, 
 
     local bg = detectBackgroundBB8(data, rot, pw, ph, stride, bb_w, bb_h)
     local dim_lut = getDimLUT(strength, bg, opts)
-
-    local p_count, px0, py0, px1, py1, min_py, max_py = collectProtectedBoxes(
-        boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h
-    )
-
-    local row_base, step_x, step_y = getBB8Traversal(rot, pw, ph, stride, cx0, cy0)
+    local row0, step_x, step_y = getBB8Traversal(rot, pw, ph, stride, cx0, cy0)
     local base_align = getPtrAlign4(data)
     -- Signed 32-bit packed bg matching int32_t* reads in LuaJIT without double conversion
     local bg_i32 = tobit(bg * 0x01010101)
     local contiguous = (step_x == 1 or step_x == -1)
-    local seg_x0, seg_x1 = {}, {}
 
-    for y = cy0, cy1 do
-        local seg_n = 0
-        if y >= min_py and y <= max_py then
-            seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
-        end
-
-        if seg_n == 0 then
-            dimBB8RowSpan(data, base_align, row_base, cx0, step_x, contiguous, cx0, cx1, bg, bg_i32, dim_lut)
-        else
-            local cursor = cx0
-            for k = 1, seg_n do
-                local sx0 = seg_x0[k]
-                local sx1 = seg_x1[k]
-                if sx0 > cursor then
-                    dimBB8RowSpan(data, base_align, row_base, cx0, step_x, contiguous, cursor, sx0 - 1, bg, bg_i32, dim_lut)
-                end
-                if sx1 + 1 > cursor then
-                    cursor = sx1 + 1
-                end
-            end
-            if cursor <= cx1 then
-                dimBB8RowSpan(data, base_align, row_base, cx0, step_x, contiguous, cursor, cx1, bg, bg_i32, dim_lut)
-            end
-        end
-
-        row_base = row_base + step_y
-    end
+    forEachUnprotectedSpan(boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h,
+        function(y, x_start, x_end)
+            dimBB8RowSpan(data, base_align, row0 + (y - cy0) * step_y, cx0, step_x, contiguous,
+                x_start, x_end, bg, bg_i32, dim_lut)
+        end)
 end
 
-local function dimRGB32RowSpan(data32, row_p, cx0, pstep_x, x_start, x_end, bg_rgb24, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-    local pidx = row_p + (x_start - cx0) * pstep_x
+--- Dim ink on logical columns [x_start..x_end] of one RGB32 row (int32_t access).
+-- `row_p` is the pixel index of logical column `col0` on that row.
+local function dimRGB32RowSpan(data32, row_p, col0, pstep_x, x_start, x_end, bg_rgb24, bg_lum, bg_r, bg_g, bg_b, ink_is_dark, keep)
+    local pidx = row_p + (x_start - col0) * pstep_x
     for _ = x_start, x_end do
         local px = data32[pidx]
         if band(px, 0x00FFFFFF) ~= bg_rgb24 then
-            local cr = band(px, 0xFF)
-            local cg = band(rshift(px, 8), 0xFF)
-            local cb = band(rshift(px, 16), 0xFF)
+            local cr, cg, cb = band(px, 0xFF), band(rshift(px, 8), 0xFF), band(rshift(px, 16), 0xFF)
             local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
-            local d = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
+            local d = ink_is_dark and (clum - bg_lum) or (bg_lum - clum)
             if d >= NOISE_FLOOR then
                 local nr = bg_r + floor((cr - bg_r) * keep + 0.5)
                 local ng = bg_g + floor((cg - bg_g) * keep + 0.5)
@@ -1964,15 +1736,15 @@ local function dimRGB32RowSpan(data32, row_p, cx0, pstep_x, x_start, x_end, bg_r
     end
 end
 
-local function dimRGBByteRowSpan(data, row_base, cx0, step_x, x_start, x_end, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-    local idx = row_base + (x_start - cx0) * step_x
+--- Dim ink on logical columns [x_start..x_end] of one RGB24/RGB32 row (byte access).
+-- `row_base` is the byte offset of logical column `col0` on that row.
+local function dimRGBByteRowSpan(data, row_base, col0, step_x, x_start, x_end, bg_lum, bg_r, bg_g, bg_b, ink_is_dark, keep)
+    local idx = row_base + (x_start - col0) * step_x
     for _ = x_start, x_end do
-        local cr = data[idx]
-        local cg = data[idx + 1]
-        local cb = data[idx + 2]
+        local cr, cg, cb = data[idx], data[idx + 1], data[idx + 2]
         if cr ~= bg_r or cg ~= bg_g or cb ~= bg_b then
             local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
-            local d = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
+            local d = ink_is_dark and (clum - bg_lum) or (bg_lum - clum)
             if d >= NOISE_FLOOR then
                 local nr = bg_r + floor((cr - bg_r) * keep + 0.5)
                 local ng = bg_g + floor((cg - bg_g) * keep + 0.5)
@@ -1991,106 +1763,64 @@ local function dimRGBByteRowSpan(data, row_base, cx0, step_x, x_start, x_end, bg
     end
 end
 
---- Fast direct FFI RGB24/RGB32 dim_narration path across all 4 rotations.
--- Linear interpolation bg + (c - bg) * keep commutes with 255 - x, so raw physical
--- memory dimming produces identical visible results in normal, Android night mode,
--- and SW-invert RGB night mode.
-local function dimNarrationRGBFast(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1, bpp)
+--- Background, dimming and access parameters shared by the fast RGB dim paths.
+local function prepareRGBDim(bb, bb_w, bb_h, strength, opts, bpp)
     local data = ffi.cast(uint8pt, bb.data)
     local rot = bb:getRotation()
     local pw = tonumber(bb.w)
     local ph = tonumber(bb.h)
     local stride = tonumber(bb.stride)
-
     local bg_lum, bg_r, bg_g, bg_b = detectBackgroundRGBRaw(data, rot, pw, ph, stride, bpp, bb_w, bb_h)
-    local raw_is_dark = bg_lum < 128
-    local keep = 1.0 - resolveDimFactor(strength, opts)
+    return {
+        data = data, rot = rot, pw = pw, ph = ph, stride = stride,
+        bg_lum = bg_lum, bg_r = bg_r, bg_g = bg_g, bg_b = bg_b,
+        is_dark = bg_lum < 128,
+        keep = 1.0 - resolveDimFactor(strength, opts),
+        word_path = canUseRGB32WordPath(data, stride, bpp),
+        bg_rgb24 = bor(bg_r, lshift(bg_g, 8), lshift(bg_b, 16)),
+    }
+end
 
-    local p_count, px0, py0, px1, py1, min_py, max_py = collectProtectedBoxes(
-        boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h
-    )
+--- Fast direct FFI RGB24/RGB32 dim_narration path across all 4 rotations.
+-- Linear interpolation bg + (c - bg) * keep commutes with 255 - x, so raw physical
+-- memory dimming produces identical visible results in normal, Android night mode,
+-- and SW-invert RGB night mode.
+local function dimNarrationRGBFast(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1, bpp)
+    local p = prepareRGBDim(bb, bb_w, bb_h, strength, opts, bpp)
+    local data = p.data
+    local bg_lum, bg_r, bg_g, bg_b, is_dark, keep = p.bg_lum, p.bg_r, p.bg_g, p.bg_b, p.is_dark, p.keep
+    local row0, step_x, step_y = getRGBTraversal(p.rot, p.pw, p.ph, p.stride, bpp, cx0, cy0)
+    local protect = opts and opts.protect_boxes
 
-    local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, bpp, cx0, cy0)
-    local seg_x0, seg_x1 = {}, {}
-
-    if canUseRGB32WordPath(data, stride, bpp) then
+    if p.word_path then
         local data32 = ffi.cast(int32pt, data)
-        local bg_rgb24 = bor(bg_r, lshift(bg_g, 8), lshift(bg_b, 16))
-        local row_p = row_base / 4
+        local bg_rgb24 = p.bg_rgb24
+        local row_p0 = row0 / 4
         local pstep_x = step_x / 4
         local pstep_y = step_y / 4
-
-        for y = cy0, cy1 do
-            local seg_n = 0
-            if y >= min_py and y <= max_py then
-                seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
-            end
-            if seg_n == 0 then
-                dimRGB32RowSpan(data32, row_p, cx0, pstep_x, cx0, cx1, bg_rgb24, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-            else
-                local cursor = cx0
-                for k = 1, seg_n do
-                    local sx0 = seg_x0[k]
-                    local sx1 = seg_x1[k]
-                    if sx0 > cursor then
-                        dimRGB32RowSpan(data32, row_p, cx0, pstep_x, cursor, sx0 - 1, bg_rgb24, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-                    end
-                    if sx1 + 1 > cursor then
-                        cursor = sx1 + 1
-                    end
-                end
-                if cursor <= cx1 then
-                    dimRGB32RowSpan(data32, row_p, cx0, pstep_x, cursor, cx1, bg_rgb24, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-                end
-            end
-            row_p = row_p + pstep_y
-        end
+        forEachUnprotectedSpan(boxes, protect, cx0, cy0, cx1, cy1, bb_w, bb_h, function(y, x_start, x_end)
+            dimRGB32RowSpan(data32, row_p0 + (y - cy0) * pstep_y, cx0, pstep_x, x_start, x_end,
+                bg_rgb24, bg_lum, bg_r, bg_g, bg_b, is_dark, keep)
+        end)
         return
     end
 
-    for y = cy0, cy1 do
-        local seg_n = 0
-        if y >= min_py and y <= max_py then
-            seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
-        end
-        if seg_n == 0 then
-            dimRGBByteRowSpan(data, row_base, cx0, step_x, cx0, cx1, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-        else
-            local cursor = cx0
-            for k = 1, seg_n do
-                local sx0 = seg_x0[k]
-                local sx1 = seg_x1[k]
-                if sx0 > cursor then
-                    dimRGBByteRowSpan(data, row_base, cx0, step_x, cursor, sx0 - 1, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-                end
-                if sx1 + 1 > cursor then
-                    cursor = sx1 + 1
-                end
-            end
-            if cursor <= cx1 then
-                dimRGBByteRowSpan(data, row_base, cx0, step_x, cursor, cx1, bg_lum, bg_r, bg_g, bg_b, raw_is_dark, keep)
-            end
-        end
-        row_base = row_base + step_y
-    end
+    forEachUnprotectedSpan(boxes, protect, cx0, cy0, cx1, cy1, bb_w, bb_h, function(y, x_start, x_end)
+        dimRGBByteRowSpan(data, row0 + (y - cy0) * step_y, cx0, step_x, x_start, x_end,
+            bg_lum, bg_r, bg_g, bg_b, is_dark, keep)
+    end)
 end
 
---- Generic dim_narration path for BB4, BB8A, and RGB buffers.
-local function dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
-    local is_rgb = bb:isRGB()
+--- Build fn(y, x_start, x_end) that dims ink on one row of a BB4, BB8A or RGB buffer
+-- through getPixel/setPixel (the generic fallback for both dim styles).
+local function makeGenericDimSpan(bb, bb_w, bb_h, strength, opts)
     local bb_type = bb:getType()
 
-    local p_count, px0, py0, px1, py1, min_py, max_py = collectProtectedBoxes(
-        boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h
-    )
-    local seg_x0, seg_x1 = {}, {}
-
-    if not is_rgb then
+    if not bb:isRGB() then
         local bg = detectBackgroundGeneric(bb, bb_w, bb_h, false)
         local dim_lut = getDimLUT(strength, bg, opts)
         local has_alpha = (bb_type == TYPE_BB8A)
-
-        local function dimGraySpan(y, x_start, x_end)
+        return function(y, x_start, x_end)
             for x = x_start, x_end do
                 local cur_c = bb:getPixel(x, y)
                 local cur = cur_c:getColor8().a
@@ -2104,32 +1834,6 @@ local function dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, c
                 end
             end
         end
-
-        for y = cy0, cy1 do
-            local seg_n = 0
-            if y >= min_py and y <= max_py then
-                seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
-            end
-            if seg_n == 0 then
-                dimGraySpan(y, cx0, cx1)
-            else
-                local cursor = cx0
-                for k = 1, seg_n do
-                    local sx0 = seg_x0[k]
-                    local sx1 = seg_x1[k]
-                    if sx0 > cursor then
-                        dimGraySpan(y, cursor, sx0 - 1)
-                    end
-                    if sx1 + 1 > cursor then
-                        cursor = sx1 + 1
-                    end
-                end
-                if cursor <= cx1 then
-                    dimGraySpan(y, cursor, cx1)
-                end
-            end
-        end
-        return
     end
 
     -- RGB buffers (RGB16, RGB24, RGB32): blend ink channels toward detected background RGB
@@ -2137,17 +1841,14 @@ local function dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, c
     local is_dark = bg_lum < 128
     local keep = 1.0 - resolveDimFactor(strength, opts)
     local has_alpha = (bb_type == TYPE_BBRGB32)
-
-    local function dimRGBSpan(y, x_start, x_end)
+    return function(y, x_start, x_end)
         for x = x_start, x_end do
             local cur_c = bb:getPixel(x, y)
-            local clum = cur_c:getColor8().a
-            local d = is_dark and (clum - bg_lum) or (bg_lum - clum)
-            if d >= NOISE_FLOOR then
+            if inkDistance(cur_c:getColor8().a, bg_lum, is_dark) >= NOISE_FLOOR then
                 local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
-                local nr = max(0, min(255, bg_r + floor((cr - bg_r) * keep + 0.5)))
-                local ng = max(0, min(255, bg_g + floor((cg - bg_g) * keep + 0.5)))
-                local nb = max(0, min(255, bg_b + floor((cb - bg_b) * keep + 0.5)))
+                local nr = scaleFromBg(bg_r, cr, keep, true)
+                local ng = scaleFromBg(bg_g, cg, keep, true)
+                local nb = scaleFromBg(bg_b, cb, keep, true)
                 if nr ~= cr or ng ~= cg or nb ~= cb then
                     if has_alpha then
                         bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
@@ -2158,31 +1859,12 @@ local function dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, c
             end
         end
     end
+end
 
-    for y = cy0, cy1 do
-        local seg_n = 0
-        if y >= min_py and y <= max_py then
-            seg_n = collectRowIntervals(y, p_count, px0, py0, px1, py1, seg_x0, seg_x1)
-        end
-        if seg_n == 0 then
-            dimRGBSpan(y, cx0, cx1)
-        else
-            local cursor = cx0
-            for k = 1, seg_n do
-                local sx0 = seg_x0[k]
-                local sx1 = seg_x1[k]
-                if sx0 > cursor then
-                    dimRGBSpan(y, cursor, sx0 - 1)
-                end
-                if sx1 + 1 > cursor then
-                    cursor = sx1 + 1
-                end
-            end
-            if cursor <= cx1 then
-                dimRGBSpan(y, cursor, cx1)
-            end
-        end
-    end
+--- Generic dim_narration path for BB4, BB8A, and RGB buffers.
+local function dimNarrationGeneric(bb, boxes, strength, bb_w, bb_h, opts, cx0, cy0, cx1, cy1)
+    local span_fn = makeGenericDimSpan(bb, bb_w, bb_h, strength, opts)
+    forEachUnprotectedSpan(boxes, opts and opts.protect_boxes, cx0, cy0, cx1, cy1, bb_w, bb_h, span_fn)
 end
 
 local function renderDimNarration(bb, boxes, strength, bb_w, bb_h, opts)
@@ -2218,21 +1900,11 @@ local function dimDialogueBB8(bb, boxes, strength, bb_w, bb_h, opts)
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
         if x0 then
-            local box_w = x1 - x0 + 1
-            local box_h = y1 - y0 + 1
             local row_base, step_x, step_y = getBB8Traversal(rot, pw, ph, stride, x0, y0)
             local contiguous = (step_x == 1 or step_x == -1)
-            if contiguous then
-                for _ = 1, box_h do
-                    local start_idx = step_x == -1 and (row_base - box_w + 1) or row_base
-                    dimBB8ContiguousSpan(data, base_align, start_idx, box_w, bg, bg_i32, dim_lut)
-                    row_base = row_base + step_y
-                end
-            else
-                for _ = 1, box_h do
-                    dimBB8StridedSpan(data, row_base, step_x, box_w, bg, dim_lut)
-                    row_base = row_base + step_y
-                end
+            for _ = y0, y1 do
+                dimBB8RowSpan(data, base_align, row_base, x0, step_x, contiguous, x0, x1, bg, bg_i32, dim_lut)
+                row_base = row_base + step_y
             end
         end
     end
@@ -2240,91 +1912,29 @@ end
 
 --- Fast direct FFI RGB24/RGB32 dim_dialogue path across all 4 rotations.
 local function dimDialogueRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
-    local data = ffi.cast(uint8pt, bb.data)
-    local rot = bb:getRotation()
-    local pw = tonumber(bb.w)
-    local ph = tonumber(bb.h)
-    local stride = tonumber(bb.stride)
-
-    local bg_lum, bg_r, bg_g, bg_b = detectBackgroundRGBRaw(data, rot, pw, ph, stride, bpp, bb_w, bb_h)
-    local raw_is_dark = bg_lum < 128
-    local keep = 1.0 - resolveDimFactor(strength, opts)
-
-    if canUseRGB32WordPath(data, stride, bpp) then
-        local data32 = ffi.cast(int32pt, data)
-        local bg_rgb24 = bor(bg_r, lshift(bg_g, 8), lshift(bg_b, 16))
-        for i = 1, #boxes do
-            local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
-            if x0 then
-                local box_w = x1 - x0 + 1
-                local box_h = y1 - y0 + 1
-                local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, 4, x0, y0)
-                local row_p = row_base / 4
-                local pstep_x = step_x / 4
-                local pstep_y = step_y / 4
-                for _ = 1, box_h do
-                    local pidx = row_p
-                    for _ = 1, box_w do
-                        local px = data32[pidx]
-                        if band(px, 0x00FFFFFF) ~= bg_rgb24 then
-                            local cr = band(px, 0xFF)
-                            local cg = band(rshift(px, 8), 0xFF)
-                            local cb = band(rshift(px, 16), 0xFF)
-                            local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
-                            local d = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
-                            if d >= NOISE_FLOOR then
-                                local nr = bg_r + floor((cr - bg_r) * keep + 0.5)
-                                local ng = bg_g + floor((cg - bg_g) * keep + 0.5)
-                                local nb = bg_b + floor((cb - bg_b) * keep + 0.5)
-                                if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                                if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                                if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-                                if nr ~= cr or ng ~= cg or nb ~= cb then
-                                    data32[pidx] = bor(band(px, 0xFF000000), nr, lshift(ng, 8), lshift(nb, 16))
-                                end
-                            end
-                        end
-                        pidx = pidx + pstep_x
-                    end
-                    row_p = row_p + pstep_y
-                end
-            end
-        end
-        return
-    end
+    local p = prepareRGBDim(bb, bb_w, bb_h, strength, opts, bpp)
+    local data = p.data
+    local bg_lum, bg_r, bg_g, bg_b, is_dark, keep = p.bg_lum, p.bg_r, p.bg_g, p.bg_b, p.is_dark, p.keep
+    local data32 = p.word_path and ffi.cast(int32pt, data) or nil
 
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
         if x0 then
-            local box_w = x1 - x0 + 1
-            local box_h = y1 - y0 + 1
-            local row_base, step_x, step_y = getRGBTraversal(rot, pw, ph, stride, bpp, x0, y0)
-            for _ = 1, box_h do
-                local idx = row_base
-                for _ = 1, box_w do
-                    local cr = data[idx]
-                    local cg = data[idx + 1]
-                    local cb = data[idx + 2]
-                    if cr ~= bg_r or cg ~= bg_g or cb ~= bg_b then
-                        local clum = rshift(4898 * cr + 9618 * cg + 1869 * cb, 14)
-                        local d = raw_is_dark and (clum - bg_lum) or (bg_lum - clum)
-                        if d >= NOISE_FLOOR then
-                            local nr = bg_r + floor((cr - bg_r) * keep + 0.5)
-                            local ng = bg_g + floor((cg - bg_g) * keep + 0.5)
-                            local nb = bg_b + floor((cb - bg_b) * keep + 0.5)
-                            if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
-                            if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
-                            if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
-                            if nr ~= cr or ng ~= cg or nb ~= cb then
-                                data[idx] = nr
-                                data[idx + 1] = ng
-                                data[idx + 2] = nb
-                            end
-                        end
-                    end
-                    idx = idx + step_x
+            if data32 then
+                local row_base, step_x, step_y = getRGBTraversal(p.rot, p.pw, p.ph, p.stride, 4, x0, y0)
+                local row_p = row_base / 4
+                local pstep_x = step_x / 4
+                local pstep_y = step_y / 4
+                for _ = y0, y1 do
+                    dimRGB32RowSpan(data32, row_p, x0, pstep_x, x0, x1, p.bg_rgb24, bg_lum, bg_r, bg_g, bg_b, is_dark, keep)
+                    row_p = row_p + pstep_y
                 end
-                row_base = row_base + step_y
+            else
+                local row_base, step_x, step_y = getRGBTraversal(p.rot, p.pw, p.ph, p.stride, bpp, x0, y0)
+                for _ = y0, y1 do
+                    dimRGBByteRowSpan(data, row_base, x0, step_x, x0, x1, bg_lum, bg_r, bg_g, bg_b, is_dark, keep)
+                    row_base = row_base + step_y
+                end
             end
         end
     end
@@ -2332,83 +1942,25 @@ end
 
 --- Generic dim_dialogue path for BB4, BB8A, and RGB buffers.
 local function dimDialogueGeneric(bb, boxes, strength, bb_w, bb_h, opts)
-    local is_rgb = bb:isRGB()
-    local bb_type = bb:getType()
-
-    if not is_rgb then
-        local bg = detectBackgroundGeneric(bb, bb_w, bb_h, false)
-        local dim_lut = getDimLUT(strength, bg, opts)
-        local has_alpha = (bb_type == TYPE_BB8A)
-
-        for i = 1, #boxes do
-            local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
-            if x0 then
-                for y = y0, y1 do
-                    for x = x0, x1 do
-                        local cur_c = bb:getPixel(x, y)
-                        local cur = cur_c:getColor8().a
-                        local nv = dim_lut[cur]
-                        if nv ~= cur then
-                            if has_alpha then
-                                bb:setPixel(x, y, Color8A(nv, cur_c:getAlpha()))
-                            else
-                                bb:setPixel(x, y, Color8(nv))
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return
-    end
-
-    local bg_lum, bg_r, bg_g, bg_b = detectBackgroundGeneric(bb, bb_w, bb_h, true)
-    local is_dark = bg_lum < 128
-    local keep = 1.0 - resolveDimFactor(strength, opts)
-    local has_alpha = (bb_type == TYPE_BBRGB32)
-
+    local span_fn = makeGenericDimSpan(bb, bb_w, bb_h, strength, opts)
     for i = 1, #boxes do
         local x0, y0, x1, y1 = clampBox(boxes[i], bb_w, bb_h, false)
         if x0 then
             for y = y0, y1 do
-                for x = x0, x1 do
-                    local cur_c = bb:getPixel(x, y)
-                    local clum = cur_c:getColor8().a
-                    local d = is_dark and (clum - bg_lum) or (bg_lum - clum)
-                    if d >= NOISE_FLOOR then
-                        local cr, cg, cb = cur_c:getR(), cur_c:getG(), cur_c:getB()
-                        local nr = max(0, min(255, bg_r + floor((cr - bg_r) * keep + 0.5)))
-                        local ng = max(0, min(255, bg_g + floor((cg - bg_g) * keep + 0.5)))
-                        local nb = max(0, min(255, bg_b + floor((cb - bg_b) * keep + 0.5)))
-                        if nr ~= cr or ng ~= cg or nb ~= cb then
-                            if has_alpha then
-                                bb:setPixel(x, y, ColorRGB32(nr, ng, nb, cur_c:getAlpha()))
-                            else
-                                bb:setPixel(x, y, ColorRGB24(nr, ng, nb))
-                            end
-                        end
-                    end
-                end
+                span_fn(y, x0, x1)
             end
         end
     end
 end
 
 local function renderDimDialogue(bb, boxes, strength, bb_w, bb_h, opts)
-    if bb:getType() == TYPE_BB8 then
-        dimDialogueBB8(bb, boxes, strength, bb_w, bb_h, opts)
-    else
-        local bpp = getFastRGBBpp(bb)
-        if bpp then
-            dimDialogueRGBFast(bb, boxes, strength, bb_w, bb_h, opts, bpp)
-        else
-            dimDialogueGeneric(bb, boxes, strength, bb_w, bb_h, opts)
-        end
-    end
+    renderByBufferType(dimDialogueBB8, dimDialogueRGBFast, dimDialogueGeneric, bb, boxes, strength, bb_w, bb_h, opts)
 end
 
 local DialogueRenderer = {
     COLOR_PRESETS = COLOR_PRESETS,
+    -- Exposed for tests.
+    _resolveInkPresetRGB = resolveInkPresetRGB,
     EMBOLDEN_PARAMS = EMBOLDEN_PARAMS,
     STRENGTH_PRESETS = EMBOLDEN_PARAMS,
 }
