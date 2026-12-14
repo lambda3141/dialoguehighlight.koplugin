@@ -230,6 +230,9 @@ local function findTextSupportsSearchFlags(doc)
     local ok, info = pcall(debug.getinfo, fn, "Su")
     if not ok or type(info) ~= "table" or info.what ~= "Lua"
         or type(info.nparams) ~= "number" or info.isvararg
+        -- Every findText wrapper takes at least self and pattern; anything
+        -- smaller is not one (some builtins report as "Lua" with 0-1 params).
+        or info.nparams < 2
     then
         return nil
     end
@@ -364,6 +367,9 @@ function DialogueHighlight:reportCompatibility(missing_required, missing_optiona
             table.concat(missing_optional, "\n"))
     else
         text = _("Dialogue highlight still works, but this KOReader version is too old to find dialogue that mixes italic or bold with normal text. Such dialogue will be only partly highlighted, or not at all.\n\nUpdate KOReader to fix this.")
+    end
+    if #outdated > 0 and (#missing_required > 0 or #missing_optional > 0) then
+        text = text .. "\n\n" .. _("This KOReader version is also too old to find dialogue that mixes italic or bold with normal text. Updating KOReader fixes that.")
     end
     UIManager:scheduleIn(1, function()
         UIManager:show(InfoMessage:new{ text = text })
