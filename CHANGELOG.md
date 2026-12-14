@@ -2,7 +2,7 @@
 
 All notable changes to `dialoguehighlight.koplugin` are documented in this file.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-14
 
 ### Fixed
 - **Old-KOReader search warning**: when KOReader is both missing an internal and too old to search across inline tags, the message now mentions both instead of only the missing internal. A `findText` that cannot be identified as KOReader's search wrapper no longer risks a false "too old" warning.
