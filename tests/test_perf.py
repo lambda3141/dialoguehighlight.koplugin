@@ -950,9 +950,19 @@ def render_rgb_ffi_fast(
 class TestStaticContractsV023(unittest.TestCase):
     """Static source & contract verification for v0.2.3 optimizations."""
 
-    def test_meta_version_030(self) -> None:
-        meta = META_PATH.read_text(encoding="utf-8")
-        self.assertRegex(meta, r'version\s*=\s*"0\.3\.0"')
+    def test_meta_version_matches_readme_and_changelog(self) -> None:
+        """_meta.lua, the README header and the newest CHANGELOG entry agree,
+        so a release bump only needs those three files, not this test."""
+        root = META_PATH.parent
+        meta = re.search(r'version\s*=\s*"([^"]+)"', META_PATH.read_text(encoding="utf-8"))
+        readme = re.search(r"^\*\*Version ([^*]+)\*\*", (root / "README.md").read_text(encoding="utf-8"), re.M)
+        changelog = re.search(r"^## \[([^\]]+)\]", (root / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(meta, "_meta.lua has no version")
+        self.assertIsNotNone(readme, "README.md has no **Version x.y.z** header")
+        self.assertIsNotNone(changelog, "CHANGELOG.md has no ## [x.y.z] entry")
+        self.assertRegex(meta.group(1), r"^\d+\.\d+\.\d+$")
+        self.assertEqual(readme.group(1), meta.group(1), "README version differs from _meta.lua")
+        self.assertEqual(changelog.group(1), meta.group(1), "newest CHANGELOG entry differs from _meta.lua")
 
     def test_main_gates_dim_narration_helpers(self) -> None:
         src = MAIN_PATH.read_text(encoding="utf-8")
