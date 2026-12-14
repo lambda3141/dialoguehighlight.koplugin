@@ -41,9 +41,10 @@ KOREADER_MODULES = {
     "ui/widget/notification",
     "ui/widget/spinwidget",
     "util",
+    "version",
 }
 
-LOCAL_PLUGIN_MODULES = {"dialogue_finder", "dialogue_renderer"}
+LOCAL_PLUGIN_MODULES = {"dialogue_finder", "dialogue_renderer", "quote_detector"}
 
 
 class LuaCheckError(Exception):
@@ -327,6 +328,7 @@ def check_contracts(root: Path) -> List[str]:
             "LuaSettings:open",
             'require("dialogue_finder")',
             'require("dialogue_renderer")',
+            'require("quote_detector")',
             '"toggle_dialogue_highlight"',
             '"cycle_dialogue_highlight_style"',
             'sorting_hint = "tools"',

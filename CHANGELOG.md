@@ -2,6 +2,22 @@
 
 All notable changes to `dialoguehighlight.koplugin` are documented in this file.
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- **More quotation conventions**: `Low-high` („…“ / „…”) for German, Czech, Polish, Hungarian and Romanian; `Reversed guillemets` (»…«) for German and Danish; and `Same-sided` (”…”) for Swedish and Finnish. All are off by default and work alongside the existing styles without highlighting the narration between quotes.
+- **Quote-style detection**: **This book → Detect quote styles for this book** samples about 20 pages spread across the book, works out which quote marks its dialogue uses (including »…« vs «…» orientation, British single quotes, quotation dashes and unclosed multi-paragraph quotes), and saves them as the book's quote-style override. An opt-in **Auto-detect quote styles for new books** setting runs this once, in the background, the first time a book is opened.
+- **Ignore short quotes without punctuation** (optional, off by default): skips scare quotes and titles such as “so-called” or “The Raven” (up to a configurable 1–8 words, default 3), while short replies that carry their own punctuation, like “No.” or “Wait—”, are still highlighted.
+- **KOReader compatibility check**: on opening a book the plugin checks the KOReader internals it relies on. If a required one is missing, highlighting is turned off for that book instead of misbehaving; if an optional one is missing, the affected feature is named. Either way the details are logged and a message is shown once per KOReader version.
+
+### Changed
+- **Color-only styles on e-ink**: `Text tint` and `Text tint + embolden` are greyed out and labelled "color screens only" when color rendering is off, the Style summary notes when a color style is being shown as Embolden, and **Cycle dialogue highlight style** skips them on grayscale screens.
+- **Renderer cleanup**: `dialogue_renderer.lua` is about 450 lines shorter. Light and dark page handling share one loop, the RGB24 and RGB32 fast paths share per-pixel functions, and Dim narration and Dim dialogue share their row and span code. The refactor alone produces byte-for-byte identical output to 0.2.4 across every buffer type, rotation, night mode, style and strength; the only rendering change in this release is the tint fix below.
+
+### Fixed
+- **Tint palette in night mode**: `Text tint` and `Text tint + embolden` picked the dark-page palette (pale ink) when a dark-background book was shown inverted (Android night mode, hardware-inverted e-ink night mode, or software-inverted RGB night mode), so dialogue appeared as pale color on a light page. They now use the palette for the background actually on screen.
+- README version header and the style list in "How It Works".
+
 ## [0.2.4] - 2026-12-04
 
 ### Fixed

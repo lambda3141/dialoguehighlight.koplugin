@@ -55,6 +55,12 @@ local QUOTE_PATTERNS = {
     -- Unclosed U+201C “ (paragraph-start or mid-paragraph, e.g. after a dialogue tag)
     -- or paragraph-opening straight " with no closing quote in that paragraph
     multiparagraph_english = '\226\128\156[^\226\128\156\226\128\157\\r\\n]+$|^[^\\S\\r\\n]*"[^"\\r\\n]+$',
+    -- U+201E „ ... U+201C “ (German, Czech) or U+201D ” (Polish, Hungarian, Romanian)
+    low_high = "\226\128\158[^\226\128\158\226\128\156\226\128\157]+[\226\128\156\226\128\157]",
+    -- U+00BB » ... U+00AB « (German, Danish)
+    reversed_guillemets = "\194\187[^\194\187\194\171]+\194\171",
+    -- U+201D ” ... U+201D ” (Swedish, Finnish): symmetric like straight quotes
+    same_double = "\226\128\157[^\226\128\157]+\226\128\157",
 }
 
 -- Split patterns for multiparagraph_english so the asymmetric curly opening quote
@@ -76,6 +82,9 @@ local INLINE_OPEN_CHARS = {
     cjk_brackets = { "\227\128\140", "\227\128\142" },
     curly_single = { "\226\128\152" },
     multiparagraph_english = { "\226\128\156" },
+    low_high = { "\226\128\158" },
+    reversed_guillemets = { "\194\187" },
+    same_double = { "\226\128\157" },
 }
 
 local INLINE_CLOSE_CHARS = {
@@ -83,6 +92,9 @@ local INLINE_CLOSE_CHARS = {
     straight_double = { '"' },
     guillemets = { "\194\187" },
     cjk_brackets = { "\227\128\141", "\227\128\143" },
+    low_high = { "\226\128\156", "\226\128\157" },
+    reversed_guillemets = { "\194\171" },
+    same_double = { "\226\128\157" },
     -- curly_single closing U+2019 is checked via hasClosingCurlySingleQuote()
     -- so contractions like don’t / it’s never trigger wasted scans.
 }
@@ -95,6 +107,9 @@ local QUOTE_KEYS = {
     "curly_single",
     "quotation_dash",
     "multiparagraph_english",
+    "low_high",
+    "reversed_guillemets",
+    "same_double",
 }
 
 local INLINE_QUOTE_KEYS = {
@@ -104,6 +119,9 @@ local INLINE_QUOTE_KEYS = {
     "cjk_brackets",
     "curly_single",
     "multiparagraph_english",
+    "low_high",
+    "reversed_guillemets",
+    "same_double",
 }
 
 DialogueFinder.QUOTE_KEYS = QUOTE_KEYS
@@ -132,6 +150,7 @@ function DialogueFinder:invalidate()
     self._scroll_spans = nil
     self._scroll_win_top = nil
     self._scroll_win_bottom = nil
+    self._short_quote_cache = {}
 end
 
 local function buildPatternsAndKey(quote_cfg)
@@ -446,6 +465,10 @@ local function isInlineOverlapFree(quote_cfg, text)
         if quote_cfg.curly_single and text:find("\226\128\152", 1, true) then
             return false
         end
+        -- Same-sided ”...” is symmetric, so offs++ yields overlapping matches.
+        if quote_cfg.same_double and text:find("\226\128\157", 1, true) then
+            return false
+        end
         local groups = 0
         if (quote_cfg.curly_double or quote_cfg.multiparagraph_english)
             and text:find("\226\128\156", 1, true)
@@ -453,6 +476,12 @@ local function isInlineOverlapFree(quote_cfg, text)
             groups = groups + 1
         end
         if quote_cfg.guillemets and text:find("\194\171", 1, true) then
+            groups = groups + 1
+        end
+        if quote_cfg.low_high and text:find("\226\128\158", 1, true) then
+            groups = groups + 1
+        end
+        if quote_cfg.reversed_guillemets and text:find("\194\187", 1, true) then
             groups = groups + 1
         end
         if quote_cfg.cjk_brackets then
@@ -466,7 +495,7 @@ local function isInlineOverlapFree(quote_cfg, text)
         return groups <= 1
     end
     -- No visible text available: check conservatively from quote_cfg alone.
-    if quote_cfg.straight_double or quote_cfg.curly_single then
+    if quote_cfg.straight_double or quote_cfg.curly_single or quote_cfg.same_double then
         return false
     end
     local groups = 0
@@ -474,6 +503,12 @@ local function isInlineOverlapFree(quote_cfg, text)
         groups = groups + 1
     end
     if quote_cfg.guillemets then
+        groups = groups + 1
+    end
+    if quote_cfg.low_high then
+        groups = groups + 1
+    end
+    if quote_cfg.reversed_guillemets then
         groups = groups + 1
     end
     if quote_cfg.cjk_brackets then
@@ -760,6 +795,115 @@ local function mergeLineBoxes(boxes)
     return merged
 end
 
+-- Delimiters recognised by the optional short-quote filter. A span is only a
+-- candidate when it both opens and closes with one of these, so paragraph-style
+-- matches (quotation dash, unclosed multi-paragraph quotes) and CJK brackets
+-- (which have no spaces to count words by) are never filtered.
+local SHORT_QUOTE_OPENERS = {
+    '"',
+    "\226\128\156", -- “
+    "\226\128\157", -- ”
+    "\226\128\158", -- „
+    "\226\128\152", -- ‘
+    "\194\171",      -- «
+    "\194\187",      -- »
+}
+local SHORT_QUOTE_CLOSERS = {
+    '"',
+    "\226\128\157", -- ”
+    "\226\128\156", -- “
+    "\226\128\153", -- ’
+    "\194\187",      -- »
+    "\194\171",      -- «
+}
+-- Punctuation that marks a quote as speech rather than a scare quote or title:
+-- ASCII . , ! ? ; : plus ellipsis, em dash and en dash.
+local SPEECH_PUNCT_UTF8 = { "\226\128\166", "\226\128\148", "\226\128\147" }
+local SHORT_QUOTE_MAX_INNER_BYTES = 120
+
+local function matchDelimiter(text, list, at_end)
+    for i = 1, #list do
+        local d = list[i]
+        local n = #d
+        if #text > n then
+            if at_end then
+                if text:sub(-n) == d then
+                    return n
+                end
+            elseif text:sub(1, n) == d then
+                return n
+            end
+        end
+    end
+    return nil
+end
+
+--- True when `text` is a delimited quote of at most `max_words` words that
+-- contains no speech punctuation, e.g. a scare quote (“so-called”) or a title
+-- (“The Raven”). Real short replies like “No.” or “Wait—” keep their
+-- punctuation inside the quotes and are not matched.
+local function isShortNonSpeechQuote(text, max_words)
+    if type(text) ~= "string" or text == "" then
+        return false
+    end
+    local open_len = matchDelimiter(text, SHORT_QUOTE_OPENERS, false)
+    if not open_len then
+        return false
+    end
+    local close_len = matchDelimiter(text, SHORT_QUOTE_CLOSERS, true)
+    if not close_len or open_len + close_len >= #text then
+        return false
+    end
+    local inner = text:sub(open_len + 1, #text - close_len)
+    if #inner > SHORT_QUOTE_MAX_INNER_BYTES then
+        return false
+    end
+    if inner:find("[%.,!%?;:]") then
+        return false
+    end
+    for i = 1, #SPEECH_PUNCT_UTF8 do
+        if inner:find(SPEECH_PUNCT_UTF8[i], 1, true) then
+            return false
+        end
+    end
+    local words = 0
+    for _ in inner:gmatch("%S+") do
+        words = words + 1
+        if words > max_words then
+            return false
+        end
+    end
+    return words > 0
+end
+
+DialogueFinder.isShortNonSpeechQuote = isShortNonSpeechQuote
+
+--- Drop short, punctuation-free quotes (scare quotes, titles) from `ranges`.
+-- Results are cached per span for the current layout.
+function DialogueFinder:_filterShortQuotes(raw_doc, ranges, max_words)
+    if not max_words or max_words <= 0 or #ranges == 0 or not raw_doc.getTextFromXPointers then
+        return ranges
+    end
+    local cache = self._short_quote_cache
+    local out = {}
+    for i = 1, #ranges do
+        local r = ranges[i]
+        local key = r.start .. "\0" .. r["end"]
+        local drop = cache[key]
+        if drop == nil then
+            local ok, text = pcall(raw_doc.getTextFromXPointers, raw_doc, r.start, r["end"], false, false)
+            drop = ok and isShortNonSpeechQuote(text, max_words) or false
+            cache[key] = drop
+        end
+        if not drop then
+            out[#out + 1] = r
+        end
+    end
+    -- getTextFromXPointers may leave a CREngine selection behind.
+    pcall(raw_doc.clearSelection, raw_doc)
+    return out
+end
+
 local function extractBoxesForRanges(raw_doc, ranges)
     local raw_boxes = {}
     for i = 1, #ranges do
@@ -921,7 +1065,9 @@ function DialogueFinder:_storePageCache(page, boxes)
     self._page_boxes[page] = boxes
 end
 
-function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
+--- Return merged screen boxes for dialogue on the current page or scroll view.
+-- @param opts table|nil { short_quote_max_words = number|nil } (nil or 0 disables the filter)
+function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg, opts)
     if not ui or not ui.document then
         return {}
     end
@@ -949,11 +1095,13 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
     local visible_pages = (doc.getVisiblePageCount and doc:getVisiblePageCount()) or 1
     local render_hash = (doc.getDocumentRenderingHash and doc:getDocumentRenderingHash(true)) or 0
     local partial_rerenders = (doc.getPartialRerenderingsCount and doc:getPartialRerenderingsCount()) or 0
+    local short_max_words = opts and tonumber(opts.short_quote_max_words) or 0
     local layout_key = tostring(render_hash)
         .. "|" .. tostring(partial_rerenders)
         .. "|" .. tostring(view_mode)
         .. "|" .. tostring(visible_pages)
         .. "|" .. cfg_key
+        .. "|" .. tostring(short_max_words)
 
     if self._cached_doc ~= doc or self._layout_key ~= layout_key then
         self:invalidate()
@@ -1105,6 +1253,7 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
             end
         end
 
+        visible_ranges = self:_filterShortQuotes(raw_doc, visible_ranges, short_max_words)
         local boxes = extractBoxesForRanges(raw_doc, visible_ranges)
         self._scroll_pos = cur_pos
         self._scroll_boxes = boxes
@@ -1380,6 +1529,9 @@ function DialogueFinder:getBoxesForCurrentPage(ui, view, quote_cfg)
 
     local matched_ranges = skip_overlap and candidate_ranges
         or filterOverlappingRanges(raw_doc, candidate_ranges)
+    -- Short-quote filtering runs after overlap filtering so quote pairing for
+    -- symmetric delimiters is decided with every match present.
+    matched_ranges = self:_filterShortQuotes(raw_doc, matched_ranges, short_max_words)
     for i = 1, #matched_ranges do
         local span = matched_ranges[i]
         if span.end_page and span.end_page > cur_page then

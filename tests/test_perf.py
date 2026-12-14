@@ -950,9 +950,9 @@ def render_rgb_ffi_fast(
 class TestStaticContractsV023(unittest.TestCase):
     """Static source & contract verification for v0.2.3 optimizations."""
 
-    def test_meta_version_024(self) -> None:
+    def test_meta_version_030(self) -> None:
         meta = META_PATH.read_text(encoding="utf-8")
-        self.assertRegex(meta, r'version\s*=\s*"0\.2\.4"')
+        self.assertRegex(meta, r'version\s*=\s*"0\.3\.0"')
 
     def test_main_gates_dim_narration_helpers(self) -> None:
         src = MAIN_PATH.read_text(encoding="utf-8")
@@ -1522,7 +1522,7 @@ class TestBB8AlignmentAndRGBFFIParity(unittest.TestCase):
         lua_script = (
             "package.path = '" + str(ROOT).replace("\\", "/") + "/?.lua;' .. package.path\n"
             "local finder = require('dialogue_finder')\n"
-            "assert(type(finder.QUOTE_KEYS) == 'table' and #finder.QUOTE_KEYS == 7)\n"
+            "assert(type(finder.QUOTE_KEYS) == 'table' and #finder.QUOTE_KEYS == 10)\n"
             "local f = finder:new()\n"
             "assert(type(f.invalidate) == 'function')\n"
             "print('LUAJIT_OK')\n"

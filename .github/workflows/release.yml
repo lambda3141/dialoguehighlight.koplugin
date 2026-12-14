@@ -25,12 +25,13 @@ jobs:
           python3 tests/check_lua.py --strict
           python3 tests/test_quotes.py
           python3 tests/test_perf.py
+          python3 tests/test_plugin_lua.py
 
       - name: Package dialoguehighlight.koplugin.zip
         run: |
           rm -rf build dialoguehighlight.koplugin.zip
           mkdir -p build/dialoguehighlight.koplugin
-          cp _meta.lua main.lua dialogue_finder.lua dialogue_renderer.lua README.md LICENSE build/dialoguehighlight.koplugin/
+          cp _meta.lua main.lua dialogue_finder.lua dialogue_renderer.lua quote_detector.lua README.md LICENSE build/dialoguehighlight.koplugin/
           (cd build && zip -r ../dialoguehighlight.koplugin.zip dialoguehighlight.koplugin)
           unzip -l dialoguehighlight.koplugin.zip
 

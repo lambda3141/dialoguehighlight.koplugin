@@ -1,8 +1,10 @@
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local InfoMessage = require("ui/widget/infomessage")
 local LuaSettings = require("luasettings")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
+local SpinWidget = require("ui/widget/spinwidget")
 local Notification = require("ui/widget/notification")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
@@ -14,6 +16,7 @@ local Screen = Device.screen
 
 local DialogueFinder = require("dialogue_finder")
 local DialogueRenderer = require("dialogue_renderer")
+local QuoteDetector = require("quote_detector")
 
 local VALID_STYLES = {
     embolden = true,
@@ -84,6 +87,20 @@ local COLOR_STYLES = {
     underline = true,
 }
 
+-- Styles that only look different on a color screen. On grayscale screens the
+-- renderer falls back to plain emboldening, so they are hidden from cycling and
+-- greyed out in the menu to avoid three identical-looking choices.
+local COLOR_ONLY_STYLES = {
+    tint = true,
+    tint_embolden = true,
+}
+
+local function isColorRenderingEnabled()
+    return Screen ~= nil
+        and Screen.isColorEnabled ~= nil
+        and Screen:isColorEnabled() == true
+end
+
 local DEFAULT_CUSTOM_GAIN = 1.30
 local MIN_CUSTOM_GAIN = 1.00
 local MAX_CUSTOM_GAIN = 2.00
@@ -100,10 +117,36 @@ local DEFAULT_QUOTES = {
     curly_single = false,
     quotation_dash = false,
     multiparagraph_english = false,
+    low_high = false,
+    reversed_guillemets = false,
+    same_double = false,
 }
+
+local DEFAULT_SHORT_QUOTE_MAX_WORDS = 3
+local MIN_SHORT_QUOTE_MAX_WORDS = 1
+local MAX_SHORT_QUOTE_MAX_WORDS = 8
 
 local DOC_SETTING_ENABLED = "dialogue_highlight_enabled"
 local DOC_SETTING_QUOTES = "dialogue_highlight_quotes"
+local DOC_SETTING_DETECTED = "dialogue_highlight_quotes_detected"
+
+-- Order and short names used when reporting detected quote styles.
+local QUOTE_SUMMARY_ORDER = {
+    "curly_double", "straight_double", "guillemets", "cjk_brackets", "curly_single",
+    "quotation_dash", "multiparagraph_english", "low_high", "reversed_guillemets", "same_double",
+}
+local QUOTE_SHORT_LABELS = {
+    curly_double = _("“…”"),
+    straight_double = _("\"…\""),
+    guillemets = _("«…»"),
+    cjk_brackets = _("「…」"),
+    curly_single = _("‘…’"),
+    quotation_dash = _("quotation dash"),
+    multiparagraph_english = _("multi-paragraph “…"),
+    low_high = _("„…“"),
+    reversed_guillemets = _("»…«"),
+    same_double = _("”…”"),
+}
 
 local function clampNumber(val, min_v, max_v, fallback)
     local n = tonumber(val)
@@ -146,6 +189,64 @@ local function copyQuoteCfg(src)
     return out
 end
 
+-- KOReader internals this plugin relies on. Required ones make highlighting
+-- impossible when missing; optional ones only degrade a feature.
+local REQUIRED_RAW_DOC_METHODS = {
+    "findText",
+    "clearSelection",
+    "getWordBoxesFromPositions",
+    "getPageFromXPointer",
+}
+local OPTIONAL_RAW_DOC_METHODS = {
+    { "getTextFromPositions", "page pre-filter (more full scans)" },
+    { "compareXPointers", "overlap filtering for straight quotes" },
+    { "getPosFromXPointer", "scroll-mode visibility checks" },
+    { "getAndClearRegexSearchError", "regex error detection" },
+    { "getTextFromXPointers", "short-quote filter and quote-style detection" },
+    { "getPageXPointer", "quote-style detection" },
+}
+local OPTIONAL_DOC_METHODS = {
+    { "getDocumentRenderingHash", "cache invalidation on re-render" },
+    { "getVisiblePageCount", "two-page mode" },
+    { "getVisiblePageNumberCount", "two-page mode" },
+    { "getPartialRerenderingsCount", "cache invalidation on partial re-render" },
+}
+
+-- CreDocument:findText(self, pattern, origin, direction, case_insensitive,
+-- page, regex, max_hits, search_flags). Older KOReader builds stop at
+-- max_hits, and their CREngine quietly ignores the MATCH_ACROSS_TEXT_NODES
+-- flag the finder passes, so a quote that crosses <i>, <b> or <span> is
+-- matched only partly or not at all. The C binding takes varargs and cannot
+-- be inspected, but the Lua wrapper ships with it, so its arity tells them apart.
+local FINDTEXT_PARAMS_WITH_SEARCH_FLAGS = 9
+
+--- Whether this KOReader's search can match across inline tags.
+-- @treturn boolean|nil true or false, or nil when it cannot be determined
+local function findTextSupportsSearchFlags(doc)
+    local fn = doc and doc.findText
+    if type(fn) ~= "function" or type(debug) ~= "table" or type(debug.getinfo) ~= "function" then
+        return nil
+    end
+    local ok, info = pcall(debug.getinfo, fn, "Su")
+    if not ok or type(info) ~= "table" or info.what ~= "Lua"
+        or type(info.nparams) ~= "number" or info.isvararg
+    then
+        return nil
+    end
+    return info.nparams >= FINDTEXT_PARAMS_WITH_SEARCH_FLAGS
+end
+
+local function getKOReaderRevision()
+    local ok, Version = pcall(require, "version")
+    if ok and Version and Version.getCurrentRevision then
+        local ok_rev, rev = pcall(Version.getCurrentRevision, Version)
+        if ok_rev and rev then
+            return tostring(rev)
+        end
+    end
+    return "unknown"
+end
+
 local DialogueHighlight = WidgetContainer:extend{
     name = "dialoguehighlight",
     is_doc_only = true,
@@ -171,10 +272,102 @@ function DialogueHighlight:init()
     end
 
     if self:isCreDocument() and self.view then
-        self.finder = DialogueFinder:new()
-        self.view:registerViewModule("dialogue_highlight", self)
-        self:_installKaleidoDitherHook()
+        local missing_required, missing_optional, outdated = self:checkCompatibility()
+        if #missing_required > 0 or #missing_optional > 0 or #outdated > 0 then
+            self:reportCompatibility(missing_required, missing_optional, outdated)
+        end
+        if #missing_required == 0 then
+            self.finder = DialogueFinder:new()
+            self.view:registerViewModule("dialogue_highlight", self)
+            self:_installKaleidoDitherHook()
+        end
     end
+end
+
+--- List KOReader internals that this plugin needs but this KOReader lacks.
+-- @treturn table missing required items (highlighting cannot work)
+-- @treturn table missing optional items ("name: feature" strings)
+-- @treturn table features this KOReader is too old for (updating fixes them)
+function DialogueHighlight:checkCompatibility()
+    local missing_required = {}
+    local missing_optional = {}
+    local outdated = {}
+    local doc = self.ui and self.ui.document
+    local raw_doc = doc and doc._document
+
+    if not raw_doc then
+        missing_required[#missing_required + 1] = "document._document"
+    else
+        for _idx, name in ipairs(REQUIRED_RAW_DOC_METHODS) do
+            if not raw_doc[name] then
+                missing_required[#missing_required + 1] = "cre." .. name
+            end
+        end
+        for _idx, entry in ipairs(OPTIONAL_RAW_DOC_METHODS) do
+            if not raw_doc[entry[1]] then
+                missing_optional[#missing_optional + 1] = "cre." .. entry[1] .. ": " .. entry[2]
+            end
+        end
+    end
+    if doc then
+        for _idx, entry in ipairs(OPTIONAL_DOC_METHODS) do
+            if type(doc[entry[1]]) ~= "function" then
+                missing_optional[#missing_optional + 1] = "CreDocument:" .. entry[1] .. ": " .. entry[2]
+            end
+        end
+        if findTextSupportsSearchFlags(doc) == false then
+            outdated[#outdated + 1] = "CreDocument:findText search_flags: dialogue that mixes italic or bold with normal text"
+        end
+    end
+    if not self.view or type(self.view.registerViewModule) ~= "function" then
+        missing_required[#missing_required + 1] = "ReaderView:registerViewModule"
+    end
+    if self.view and type(self.view.highlight) ~= "table" then
+        missing_optional[#missing_optional + 1] = "ReaderView.highlight: saved-highlight protection"
+    end
+    if type(UIManager._window_stack) ~= "table"
+        or type(UIManager.isWidgetShown) ~= "function"
+        or type(UIManager.getTopmostVisibleWidget) ~= "function"
+    then
+        missing_optional[#missing_optional + 1] = "UIManager window stack: pausing during selection, search and dictionary"
+    end
+    return missing_required, missing_optional, outdated
+end
+
+--- Log missing internals and tell the user once per KOReader version.
+function DialogueHighlight:reportCompatibility(missing_required, missing_optional, outdated)
+    outdated = outdated or {}
+    for _idx, item in ipairs(missing_required) do
+        logger.err("DialogueHighlight: missing required KOReader internal:", item)
+    end
+    for _idx, item in ipairs(missing_optional) do
+        logger.warn("DialogueHighlight: missing optional KOReader internal:", item)
+    end
+    for _idx, item in ipairs(outdated) do
+        logger.warn("DialogueHighlight: KOReader too old for:", item)
+    end
+
+    local signature = getKOReaderRevision() .. "|" .. table.concat(missing_required, ",")
+        .. "|" .. table.concat(missing_optional, ",") .. "|" .. table.concat(outdated, ",")
+    if not self.settings or self.settings:readSetting("compat_warned") == signature then
+        return
+    end
+    self.settings:saveSetting("compat_warned", signature)
+    self.settings:flush()
+
+    local text
+    if #missing_required > 0 then
+        text = T(_("Dialogue highlight is turned off for this book: this KOReader version is missing functions the plugin needs.\n\n%1\n\nPlease report this to the plugin author."),
+            table.concat(missing_required, "\n"))
+    elseif #missing_optional > 0 then
+        text = T(_("Dialogue highlight still works, but this KOReader version changed some internals, so these features may be limited:\n\n%1\n\nPlease report this to the plugin author."),
+            table.concat(missing_optional, "\n"))
+    else
+        text = _("Dialogue highlight still works, but this KOReader version is too old to find dialogue that mixes italic or bold with normal text. Such dialogue will be only partly highlighted, or not at all.\n\nUpdate KOReader to fix this.")
+    end
+    UIManager:scheduleIn(1, function()
+        UIManager:show(InfoMessage:new{ text = text })
+    end)
 end
 
 function DialogueHighlight:_installKaleidoDitherHook()
@@ -233,6 +426,15 @@ function DialogueHighlight:loadSettings()
 
     local saved_quotes = self.settings:readSetting("quotes")
     self.quote_cfg = normalizeQuoteCfg(saved_quotes, DEFAULT_QUOTES)
+
+    self.auto_detect_quotes = self.settings:isTrue("auto_detect_quotes")
+    self.skip_short_quotes = self.settings:isTrue("skip_short_quotes")
+    self.short_quote_max_words = math.floor(clampNumber(
+        self.settings:readSetting("short_quote_max_words", DEFAULT_SHORT_QUOTE_MAX_WORDS),
+        MIN_SHORT_QUOTE_MAX_WORDS,
+        MAX_SHORT_QUOTE_MAX_WORDS,
+        DEFAULT_SHORT_QUOTE_MAX_WORDS
+    ))
 end
 
 function DialogueHighlight:saveSettings()
@@ -246,6 +448,9 @@ function DialogueHighlight:saveSettings()
     self.settings:saveSetting("custom_gain", self.custom_gain)
     self.settings:saveSetting("custom_shift", self.custom_shift)
     self.settings:saveSetting("quotes", copyQuoteCfg(self.quote_cfg))
+    self.settings:saveSetting("auto_detect_quotes", self.auto_detect_quotes)
+    self.settings:saveSetting("skip_short_quotes", self.skip_short_quotes)
+    self.settings:saveSetting("short_quote_max_words", self.short_quote_max_words)
     self.settings:flush()
 end
 
@@ -291,6 +496,85 @@ function DialogueHighlight:syncBookSettings()
     else
         doc_settings:delSetting(DOC_SETTING_QUOTES)
     end
+end
+
+local function summarizeQuoteCfg(cfg)
+    local parts = {}
+    for i = 1, #QUOTE_SUMMARY_ORDER do
+        local key = QUOTE_SUMMARY_ORDER[i]
+        if cfg[key] then
+            parts[#parts + 1] = QUOTE_SHORT_LABELS[key]
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+--- Sample the book, guess its quote conventions and save them as this book's
+-- quote-style override.
+-- @param interactive boolean show a dialog with the result (menu action) rather
+--        than a short notification (automatic first-open detection)
+-- @treturn boolean true when a configuration was detected and applied
+function DialogueHighlight:detectBookQuoteStyles(interactive)
+    if not self:isCreDocument() then
+        return false
+    end
+    local doc_settings = self.ui.doc_settings
+    if doc_settings then
+        doc_settings:saveSetting(DOC_SETTING_DETECTED, true)
+    end
+
+    local raw_doc = self.ui.document._document
+    local ok, cfg = pcall(QuoteDetector.detect, raw_doc)
+    if not ok then
+        logger.warn("DialogueHighlight: quote detection failed:", cfg)
+        cfg = nil
+    end
+
+    if not cfg then
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = _("No dialogue quote marks were found in the sampled pages. Quote styles were left unchanged."),
+            })
+        end
+        return false
+    end
+
+    self.book_quote_cfg = normalizeQuoteCfg(cfg, DEFAULT_QUOTES)
+    self:syncBookSettings()
+    self:invalidateCache()
+    self:refreshPage()
+
+    local summary = summarizeQuoteCfg(self.book_quote_cfg)
+    if interactive then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Quote styles for this book: %1\n\nYou can adjust them under Dialogue highlight → Quote styles."), summary),
+        })
+    else
+        UIManager:show(Notification:new{
+            text = T(_("Dialogue quote styles: %1"), summary),
+        })
+    end
+    return true
+end
+
+function DialogueHighlight:onReaderReady()
+    if not self.auto_detect_quotes or not self:isCreDocument() then
+        return
+    end
+    local doc_settings = self.ui.doc_settings
+    if not doc_settings
+        or doc_settings:readSetting(DOC_SETTING_QUOTES) ~= nil
+        or doc_settings:isTrue(DOC_SETTING_DETECTED)
+    then
+        return
+    end
+    -- Run after the first page has been shown so opening the book is not delayed.
+    local document = self.ui.document
+    UIManager:scheduleIn(1, function()
+        if self.ui and self.ui.document == document and self:isCreDocument() then
+            self:detectBookQuoteStyles(false)
+        end
+    end)
 end
 
 function DialogueHighlight:onSaveSettings()
@@ -407,14 +691,7 @@ function DialogueHighlight:onCycleDialogueHighlightStyle()
     if not self:isCreDocument() then
         return
     end
-    local next_idx = 1
-    for i = 1, #STYLE_ORDER do
-        if STYLE_ORDER[i] == self.style then
-            next_idx = (i % #STYLE_ORDER) + 1
-            break
-        end
-    end
-    local next_style = STYLE_ORDER[next_idx]
+    local next_style = self:getNextStyle(self.style, isColorRenderingEnabled())
     self.style = next_style
     self:saveSettings()
     self:refreshPage()
@@ -422,6 +699,26 @@ function DialogueHighlight:onCycleDialogueHighlightStyle()
         text = T(_("Dialogue highlight style: %1"), STYLE_LABELS[next_style] or next_style),
     })
     return true
+end
+
+--- Return the style after `current` in STYLE_ORDER, skipping color-only styles
+-- when color rendering is off (they would look identical to Embolden).
+function DialogueHighlight:getNextStyle(current, color_enabled)
+    local count = #STYLE_ORDER
+    local start_idx = 0
+    for i = 1, count do
+        if STYLE_ORDER[i] == current then
+            start_idx = i
+            break
+        end
+    end
+    for step = 1, count do
+        local candidate = STYLE_ORDER[((start_idx + step - 1) % count) + 1]
+        if color_enabled or not COLOR_ONLY_STYLES[candidate] then
+            return candidate
+        end
+    end
+    return "embolden"
 end
 
 function DialogueHighlight:setStyle(style)
@@ -529,6 +826,41 @@ function DialogueHighlight:showCustomStrengthDialog(touchmenu_instance)
     dialog:onShowKeyboard()
 end
 
+function DialogueHighlight:toggleSkipShortQuotes()
+    self.skip_short_quotes = not self.skip_short_quotes
+    self:saveSettings()
+    self:invalidateCache()
+    self:refreshPage()
+end
+
+function DialogueHighlight:showShortQuoteLengthDialog(touchmenu_instance)
+    UIManager:show(SpinWidget:new{
+        title_text = _("Short quote length"),
+        info_text = _("Quotes with this many words or fewer, and no punctuation inside the quote marks, are not highlighted."),
+        value = self.short_quote_max_words,
+        value_min = MIN_SHORT_QUOTE_MAX_WORDS,
+        value_max = MAX_SHORT_QUOTE_MAX_WORDS,
+        value_step = 1,
+        value_hold_step = 2,
+        default_value = DEFAULT_SHORT_QUOTE_MAX_WORDS,
+        unit = _("words"),
+        callback = function(spin)
+            self.short_quote_max_words = math.floor(clampNumber(
+                spin.value,
+                MIN_SHORT_QUOTE_MAX_WORDS,
+                MAX_SHORT_QUOTE_MAX_WORDS,
+                DEFAULT_SHORT_QUOTE_MAX_WORDS
+            ))
+            self:saveSettings()
+            self:invalidateCache()
+            self:refreshPage()
+            if touchmenu_instance then
+                touchmenu_instance:updateItems()
+            end
+        end,
+    })
+end
+
 function DialogueHighlight:toggleQuoteStyle(key)
     if DEFAULT_QUOTES[key] == nil then
         return
@@ -549,50 +881,20 @@ function DialogueHighlight:addToMainMenu(menu_items)
         return self:isCreDocument()
     end
 
-    local style_items = {
-        {
-            text = STYLE_LABELS.embolden,
+    local style_items = {}
+    for _idx, style_key in ipairs(STYLE_ORDER) do
+        local item = {
+            text = STYLE_LABELS[style_key],
             radio = true,
-            checked_func = function() return self.style == "embolden" end,
-            callback = function() self:setStyle("embolden") end,
-        },
-        {
-            text = STYLE_LABELS.tint,
-            radio = true,
-            checked_func = function() return self.style == "tint" end,
-            callback = function() self:setStyle("tint") end,
-        },
-        {
-            text = STYLE_LABELS.tint_embolden,
-            radio = true,
-            checked_func = function() return self.style == "tint_embolden" end,
-            callback = function() self:setStyle("tint_embolden") end,
-        },
-        {
-            text = STYLE_LABELS.shade,
-            radio = true,
-            checked_func = function() return self.style == "shade" end,
-            callback = function() self:setStyle("shade") end,
-        },
-        {
-            text = STYLE_LABELS.underline,
-            radio = true,
-            checked_func = function() return self.style == "underline" end,
-            callback = function() self:setStyle("underline") end,
-        },
-        {
-            text = STYLE_LABELS.dim_narration,
-            radio = true,
-            checked_func = function() return self.style == "dim_narration" end,
-            callback = function() self:setStyle("dim_narration") end,
-        },
-        {
-            text = STYLE_LABELS.dim_dialogue,
-            radio = true,
-            checked_func = function() return self.style == "dim_dialogue" end,
-            callback = function() self:setStyle("dim_dialogue") end,
-        },
-    }
+            checked_func = function() return self.style == style_key end,
+            callback = function() self:setStyle(style_key) end,
+        }
+        if COLOR_ONLY_STYLES[style_key] then
+            item.text = T(_("%1 — color screens only"), STYLE_LABELS[style_key])
+            item.enabled_func = isColorRenderingEnabled
+        end
+        style_items[#style_items + 1] = item
+    end
 
     local color_preset_items = {
         {
@@ -703,6 +1005,48 @@ function DialogueHighlight:addToMainMenu(menu_items)
             checked_func = function() return self:getEffectiveQuoteCfg().multiparagraph_english end,
             callback = function() self:toggleQuoteStyle("multiparagraph_english") end,
         },
+        {
+            text = _("Low-high („…“ / „…”) — German, Polish, Czech"),
+            checked_func = function() return self:getEffectiveQuoteCfg().low_high end,
+            callback = function() self:toggleQuoteStyle("low_high") end,
+        },
+        {
+            text = _("Reversed guillemets (»…«) — German, Danish"),
+            checked_func = function() return self:getEffectiveQuoteCfg().reversed_guillemets end,
+            callback = function() self:toggleQuoteStyle("reversed_guillemets") end,
+        },
+        {
+            text = _("Same-sided (”…”) — Swedish, Finnish"),
+            checked_func = function() return self:getEffectiveQuoteCfg().same_double end,
+            callback = function() self:toggleQuoteStyle("same_double") end,
+            separator = true,
+        },
+        {
+            text = _("Ignore short quotes without punctuation"),
+            help_text = _("Skips scare quotes and titles such as “so-called” or “The Raven”. Short replies that carry their own punctuation, like “No.” or “Wait—”, are still highlighted. British-style dialogue that puts commas outside the quotes (‘Come here’, she said) may be skipped when short."),
+            checked_func = function() return self.skip_short_quotes end,
+            callback = function() self:toggleSkipShortQuotes() end,
+        },
+        {
+            text_func = function()
+                return T(_("Short quote length: up to %1 words"), self.short_quote_max_words)
+            end,
+            enabled_func = function() return self.skip_short_quotes end,
+            keep_menu_open = true,
+            separator = true,
+            callback = function(touchmenu_instance)
+                self:showShortQuoteLengthDialog(touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Auto-detect quote styles for new books"),
+            help_text = _("When a book is opened for the first time, sample its text and set this book's quote styles to match. Books that already have their own quote styles are left alone."),
+            checked_func = function() return self.auto_detect_quotes end,
+            callback = function()
+                self.auto_detect_quotes = not self.auto_detect_quotes
+                self:saveSettings()
+            end,
+        },
     }
 
     local book_override_items = {
@@ -724,6 +1068,17 @@ function DialogueHighlight:addToMainMenu(menu_items)
             separator = true,
             checked_func = function() return self.book_enabled_override == false end,
             callback = function() self:setBookEnabledOverride(false) end,
+        },
+        {
+            text = _("Detect quote styles for this book"),
+            help_text = _("Samples pages across the book, works out which quote marks its dialogue uses, and saves them as this book's quote styles."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                self:detectBookQuoteStyles(true)
+                if touchmenu_instance then
+                    touchmenu_instance:updateItems()
+                end
+            end,
         },
         {
             text = _("Override quote styles for this book"),
@@ -783,7 +1138,11 @@ function DialogueHighlight:addToMainMenu(menu_items)
             },
             {
                 text_func = function()
-                    return T(_("Style: %1"), STYLE_LABELS[self.style] or self.style)
+                    local label = STYLE_LABELS[self.style] or self.style
+                    if COLOR_ONLY_STYLES[self.style] and not isColorRenderingEnabled() then
+                        return T(_("Style: %1 (shown as Embolden here)"), label)
+                    end
+                    return T(_("Style: %1"), label)
                 end,
                 sub_item_table = style_items,
             },
@@ -792,9 +1151,7 @@ function DialogueHighlight:addToMainMenu(menu_items)
                     return T(_("Color preset: %1"), COLOR_PRESET_LABELS[self.color_preset] or self.color_preset)
                 end,
                 enabled_func = function()
-                    return Screen ~= nil
-                        and Screen.isColorEnabled ~= nil
-                        and Screen:isColorEnabled()
+                    return isColorRenderingEnabled()
                         and COLOR_STYLES[self.style] == true
                 end,
                 sub_item_table = color_preset_items,
@@ -996,7 +1353,10 @@ function DialogueHighlight:paintTo(bb, x, y)
     end
 
     local quote_cfg = self:getEffectiveQuoteCfg()
-    local ok_find, boxes = pcall(self.finder.getBoxesForCurrentPage, self.finder, self.ui, self.view, quote_cfg)
+    local finder_opts = {
+        short_quote_max_words = self.skip_short_quotes and self.short_quote_max_words or 0,
+    }
+    local ok_find, boxes = pcall(self.finder.getBoxesForCurrentPage, self.finder, self.ui, self.view, quote_cfg, finder_opts)
     if not ok_find then
         logger.err("DialogueHighlight: finder failed:", boxes)
         return

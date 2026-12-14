@@ -38,6 +38,7 @@ RCJK1 = "\u300D"  # 」
 LCJK2 = "\u300E"  # 『
 RCJK2 = "\u300F"  # 』
 EMDASH = "\u2014"  # —
+BDQUO = "\u201E"  # „
 HORBAR = "\u2015"  # ―
 
 EXPECTED_QUOTE_KEYS = {
@@ -48,6 +49,9 @@ EXPECTED_QUOTE_KEYS = {
     "curly_single",
     "quotation_dash",
     "multiparagraph_english",
+    "low_high",
+    "reversed_guillemets",
+    "same_double",
 }
 
 # CREngine lvtinydom.cpp checkEvilRegex rejects nested quantifiers matching this pattern
@@ -217,6 +221,47 @@ class TestDialogueQuotes(unittest.TestCase):
             )
         combined = "|".join(LUA_PATTERNS.values())
         self.assertIsNone(CRE_EVIL_REGEX.search(combined))
+
+    def test_low_high_german_and_polish(self) -> None:
+        cfg = {"low_high": True}
+        german = f"{BDQUO}Komm her{LDQUO}, sagte er. {BDQUO}Jetzt!{LDQUO}"
+        self.assertEqual(
+            crengine_find_text_and_filter(german, cfg),
+            [f"{BDQUO}Komm her{LDQUO}", f"{BDQUO}Jetzt!{LDQUO}"],
+        )
+        polish = f"{BDQUO}Tak{RDQUO} \u2013 powiedzia\u0142. {BDQUO}Nie.{RDQUO}"
+        self.assertEqual(
+            crengine_find_text_and_filter(polish, cfg),
+            [f"{BDQUO}Tak{RDQUO}", f"{BDQUO}Nie.{RDQUO}"],
+        )
+
+    def test_low_high_with_default_styles_does_not_leak_narration(self) -> None:
+        # With curly double and multi-paragraph English also on, the German closing
+        # quote must not start a match that runs into the narration after it.
+        cfg = dict(self.default_cfg, low_high=True, multiparagraph_english=True)
+        text = f"{BDQUO}Komm her{LDQUO}, sagte er und ging."
+        self.assertEqual(crengine_find_text_and_filter(text, cfg), [f"{BDQUO}Komm her{LDQUO}"])
+
+    def test_reversed_guillemets_alone_and_with_french_guillemets(self) -> None:
+        text = f"{RAQUO}Komm her{LAQUO}, sagte er. {RAQUO}Jetzt!{LAQUO}"
+        expected = [f"{RAQUO}Komm her{LAQUO}", f"{RAQUO}Jetzt!{LAQUO}"]
+        self.assertEqual(crengine_find_text_and_filter(text, {"reversed_guillemets": True}), expected)
+        # French guillemets on too: «, sagte er. » between the quotes must be dropped.
+        both = dict(self.default_cfg, reversed_guillemets=True)
+        self.assertEqual(crengine_find_text_and_filter(text, both), expected)
+
+    def test_same_double_swedish_no_narration_leak(self) -> None:
+        text = f"{RDQUO}Hej{RDQUO}, sa han. {RDQUO}Kom hit.{RDQUO}"
+        cfg = dict(self.default_cfg, same_double=True)
+        self.assertEqual(
+            crengine_find_text_and_filter(text, cfg),
+            [f"{RDQUO}Hej{RDQUO}", f"{RDQUO}Kom hit.{RDQUO}"],
+        )
+
+    def test_german_low_high_not_matched_by_default_styles(self) -> None:
+        # Default styles find nothing in „…“ dialogue, which is why low_high exists.
+        text = f"{BDQUO}Komm her{LDQUO}, sagte er. {BDQUO}Jetzt!{LDQUO}"
+        self.assertEqual(crengine_find_text_and_filter(text, self.default_cfg), [])
 
     def test_curly_double_quotes(self) -> None:
         text = f"He paused. {LDQUO}Wait for me,{RDQUO} she called out."
